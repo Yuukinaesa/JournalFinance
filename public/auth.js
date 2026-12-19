@@ -162,7 +162,11 @@ class Auth {
 
             // Save Session
             localStorage.setItem('auth_token', data.token);
-            localStorage.setItem('auth_refresh_token', data.refreshToken);
+            if (typeof data.refreshToken === 'string' && data.refreshToken) {
+                localStorage.setItem('auth_refresh_token', data.refreshToken);
+            } else {
+                localStorage.removeItem('auth_refresh_token');
+            }
             localStorage.setItem('auth_user', JSON.stringify(data.user));
 
             return data;
@@ -276,9 +280,14 @@ class Auth {
 
         try {
             const data = await res.json();
+            if (!data || typeof data.token !== 'string' || !data.token) {
+                throw new Error('Invalid refresh response');
+            }
             localStorage.setItem('auth_token', data.token); // Update Access Token
             // SECURITY: Always update refresh token (rotation)
-            if (data.refreshToken) localStorage.setItem('auth_refresh_token', data.refreshToken);
+            if (typeof data.refreshToken === 'string' && data.refreshToken) {
+                localStorage.setItem('auth_refresh_token', data.refreshToken);
+            }
 
             return data.token;
         } catch (e) {

@@ -9,6 +9,7 @@ class MockD1Database {
         this.users = [];
         this.entries = [];
         this.lastId = 0;
+        this.clock = 1700000000000;
     }
     prepare(query) {
         return new MockStatement(this, query);
@@ -60,7 +61,8 @@ class MockD1Database {
             if (!this.entries.find(e => e.id === id)) {
                 this.entries.push({
                     id, user_id, date, title, type, amount, reason,
-                    highlight, pinned, has_image, image_data, timestamp, last_synced: 1000
+                    highlight, pinned, has_image, image_data, timestamp,
+                    last_synced: ++this.clock
                 });
                 return { meta: { changes: 1 } };
             }
@@ -71,7 +73,8 @@ class MockD1Database {
             if (lowerSql.includes('max(last_synced)')) {
                 const userId = bindings[0];
                 const userEntries = this.entries.filter(e => e.user_id === userId);
-                const stat = { latest_sync: 1000, total: userEntries.length };
+                const latestSync = userEntries.reduce((max, e) => Math.max(max, e.last_synced || 0), 0);
+                const stat = { latest_sync: latestSync, total: userEntries.length };
                 return mode === 'first' ? stat : { results: [stat] };
             }
             let results = this.entries;
@@ -106,6 +109,7 @@ class MockD1Database {
                     entry.timestamp = bindings[7];
                     entry.has_image = entry.image_data ? 1 : 0;
                 }
+                entry.last_synced = ++this.clock;
             }
             return { meta: { changes: entry ? 1 : 0 } };
         }
@@ -305,10 +309,91 @@ async function run() {
     });
 
     await test('Malformed stored password hashes fail closed', async () => {
-        const cases = ['pbkdf2$abc$zz$zz', 'pbkdf2$100$nothex$nothex', 'pbkdf2$100$' + 'a'.repeat(32), '', null, undefined];
+        const validSalt = 'a'.repeat(32);
+        const validHash = 'b'.repeat(64);
+        const cases = [
+            'pbkdf2$abc$zz$zz',
+            'pbkdf2$100$nothex$nothex',
+            `pbkdf2$100$${validSalt}`,
+            `pbkdf2$100abc$${validSalt}$${validHash}`,
+            '',
+            null,
+            undefined
+        ];
         for (const hash of cases) {
             assert.equal(await worker.verifyPassword('password123', hash), false);
         }
+    });
+
+    await test('Legacy SHA-256 password logs in and upgrades to PBKDF2', async () => {
+        const env = makeEnv();
+        const password = 'LegacyPass123';
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(password));
+        const legacyHash = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+        env.DB.users.push({
+            id: ++env.DB.lastId,
+            email: 'legacy@example.com',
+            username: 'legacyuser',
+            password_hash: legacyHash,
+            token_version: 1,
+            preferences: null
+        });
+
+        // Wrong password must still fail on legacy path
+        const bad = await worker.fetch(req('POST', '/api/auth/login', {
+            email: 'legacy@example.com',
+            password: 'WrongLegacy123'
+        }), env, ctx);
+        assert.equal(bad.status, 401);
+
+        const good = await worker.fetch(req('POST', '/api/auth/login', {
+            email: 'legacy@example.com',
+            password
+        }), env, ctx);
+        assert.equal(good.status, 200);
+        const stored = env.DB.users.find(u => u.email === 'legacy@example.com');
+        assert.ok(stored.password_hash.startsWith('pbkdf2$'), 'legacy hash must upgrade to PBKDF2');
+    });
+
+    await test('Corrupted stored preferences degrade to empty object', async () => {
+        const env = makeEnv();
+        const { token, userId } = await registerAndLogin(env, 'corruptprefs@example.com', 'corruptuser');
+        const user = env.DB.users.find(u => u.id === userId);
+        user.preferences = '{not valid json';
+        const res = await worker.fetch(req('GET', '/api/user/preferences', null, {
+            Authorization: `Bearer ${token}`
+        }), env, ctx);
+        assert.equal(res.status, 200);
+        assert.deepEqual((await res.json()).preferences, {});
+    });
+
+    await test('ETag changes when an entry is updated', async () => {
+        const env = makeEnv();
+        const { token } = await registerAndLogin(env, 'etagwrite@example.com', 'etagwriteuser');
+        const auth = { Authorization: `Bearer ${token}` };
+        const baseEntry = { id: 'etag_entry_1', date: '2026-06-01', type: 'saham', amount: 0, title: 'Versi 1', reason: '', highlight: false, pinned: false, timestamp: Date.now() };
+
+        const create = await worker.fetch(req('POST', '/api/entries', baseEntry, auth), env, ctx);
+        assert.equal(create.status, 200);
+
+        const first = await worker.fetch(req('GET', '/api/entries', null, auth), env, ctx);
+        assert.equal(first.status, 200);
+        const firstEtag = first.headers.get('ETag');
+        assert.ok(firstEtag);
+
+        const update = await worker.fetch(req('POST', '/api/entries', { ...baseEntry, title: 'Versi 2' }, auth), env, ctx);
+        assert.equal(update.status, 200);
+
+        const second = await worker.fetch(req('GET', '/api/entries', null, {
+            ...auth,
+            'If-None-Match': firstEtag
+        }), env, ctx);
+        assert.equal(second.status, 200, 'stale ETag must not produce 304 after write');
+        const secondEtag = second.headers.get('ETag');
+        assert.ok(secondEtag);
+        assert.notEqual(secondEtag, firstEtag);
+        const body = await second.json();
+        assert.equal(body.data.find(e => e.id === 'etag_entry_1').title, 'Versi 2');
     });
 
     await test('Duplicate username registration reports username conflict', async () => {
@@ -443,6 +528,52 @@ async function run() {
         assert.equal(withImg.has_image, 1, 'stored image must stay flagged after metadata-only sync');
         assert.ok(withImg.image_data, 'stored image_data must be preserved');
         assert.equal(withImg.title, 'Image Updated');
+    });
+
+    await test('Refresh rejects deleted user and rotated tokens uniformly', async () => {
+        const env = makeEnv();
+        const { refreshToken, userId } = await registerAndLogin(env, 'deletedrefresh@example.com', 'deletedrefresh');
+        const originalWarn = console.warn;
+        const warnings = [];
+        console.warn = (...args) => warnings.push(args.join(' '));
+
+        // Missing user must return the same 401 contract as any invalid refresh token
+        env.DB.users = env.DB.users.filter(u => u.id !== userId);
+        const deletedRes = await worker.fetch(req('POST', '/api/auth/refresh', { refreshToken }), env, ctx);
+        assert.equal(deletedRes.status, 401);
+        assert.equal((await deletedRes.json()).error, 'Invalid or expired refresh token');
+
+        // Malformed token must not leak internal parser details in logs
+        const malformedRes = await worker.fetch(req('POST', '/api/auth/refresh', { refreshToken: 'not.a.jwt' }), env, ctx);
+        assert.equal(malformedRes.status, 401);
+        for (const line of warnings) {
+            assert.ok(!line.includes('not.a.jwt'));
+            assert.ok(!line.includes('Malformed'));
+        }
+        console.warn = originalWarn;
+    });
+
+    await test('Token version zero is treated as an invalid version, not legacy', async () => {
+        const env = makeEnv();
+        const { userId } = await registerAndLogin(env, 'vzero@example.com', 'vzerouser');
+        const forged = await worker.signToken({
+            id: userId, email: 'vzero@example.com', username: 'vzerouser', v: 0
+        }, env.JWT_SECRET, 'access');
+        const res = await worker.fetch(req('GET', '/api/entries', null, {
+            Authorization: `Bearer ${forged}`
+        }), env, ctx);
+        assert.equal(res.status, 401);
+
+        // logout-all rotates version and invalidates the refresh token
+        const second = await registerAndLogin(env, 'rotate@example.com', 'rotateuser');
+        const logoutAll = await worker.fetch(req('POST', '/api/auth/logout-all', null, {
+            Authorization: `Bearer ${second.token}`
+        }), env, ctx);
+        assert.equal(logoutAll.status, 200);
+        const rotated = await worker.fetch(req('POST', '/api/auth/refresh', {
+            refreshToken: second.refreshToken
+        }), env, ctx);
+        assert.equal(rotated.status, 401);
     });
 
     await test('Static 404 fallback preserves 404 status', async () => {

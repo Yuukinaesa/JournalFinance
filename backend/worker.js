@@ -38,6 +38,11 @@ const CONSTANTS = {
     MAX_FUTURE_TIMESTAMP_MS: 86400000,       // 24 hours clock skew tolerance
 };
 
+const DUMMY_PASSWORD_HASH = `pbkdf2$${CONSTANTS.PBKDF2_ITERATIONS}$${'0'.repeat(32)}$${'0'.repeat(64)}`;
+// Millisecond-precision sync marker. The schema historically stored seconds,
+// which made ETags collide when two writes happened within the same second.
+const SQL_NOW_MS = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+
 export default {
     async fetch(request, env, _ctx) {
         const url = new URL(request.url);
@@ -224,8 +229,9 @@ export default {
                         // Check token version (logout-all invalidation)
                         const user = await env.DB.prepare('SELECT id, email, username, token_version FROM users WHERE id = ?').bind(payload.id).first();
                         if (!user) {
-                            return new Response(JSON.stringify({ error: 'User not found' }), {
-                                status: 404,
+                            // Same generic response as other invalid refresh attempts
+                            return new Response(JSON.stringify({ error: 'Invalid or expired refresh token' }), {
+                                status: 401,
                                 headers: corsHeaders
                             });
                         }
@@ -258,7 +264,10 @@ export default {
                         }), { headers: corsHeaders });
 
                     } catch (e) {
-                        console.warn(JSON.stringify({ event: 'AUTH_REFRESH_FAILED', reason: e.message, timestamp: Date.now() }));
+                        const reason = e && e.message === 'JWT_SECRET not configured'
+                            ? 'Server configuration error'
+                            : 'Invalid or expired refresh token';
+                        console.warn(JSON.stringify({ event: 'AUTH_REFRESH_FAILED', reason, timestamp: Date.now() }));
                         return new Response(JSON.stringify({ error: 'Invalid or expired refresh token' }), {
                             status: 401,
                             headers: corsHeaders
@@ -285,7 +294,18 @@ export default {
                             .bind(user.id)
                             .first();
 
-                        const preferences = row && row.preferences ? JSON.parse(row.preferences) : {};
+                        let preferences = {};
+                        if (row && row.preferences) {
+                            try {
+                                const parsed = JSON.parse(row.preferences);
+                                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                                    preferences = parsed;
+                                }
+                            } catch {
+                                // Legacy/corrupted row: fall back to empty preferences instead of 500
+                                preferences = {};
+                            }
+                        }
                         return new Response(JSON.stringify({ success: true, preferences }), { headers: corsHeaders });
                     } catch {
                         return new Response(JSON.stringify({ error: 'Failed to fetch preferences' }), { status: 500, headers: corsHeaders });
@@ -498,7 +518,7 @@ export default {
                         await env.DB.batch([
                             env.DB.prepare(`
                                 INSERT OR IGNORE INTO entries (id, user_id, date, title, type, amount, reason, highlight, pinned, has_image, image_data, timestamp, last_synced)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(strftime('%s', 'now') AS INTEGER))
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${SQL_NOW_MS})
                             `).bind(
                                 e.id, user.id, e.date, title, e.type, amount, reason,
                                 highlight ? 1 : 0, pinned ? 1 : 0, hasImage ? 1 : 0, imageDataToSave, timestamp
@@ -507,7 +527,7 @@ export default {
                                 UPDATE entries SET
                                 date=?, title=?, type=?, amount=?, reason=?, 
                                 highlight=?, pinned=?, has_image=?, image_data=?, timestamp=?,
-                                last_synced=CAST(strftime('%s', 'now') AS INTEGER)
+                                last_synced=${SQL_NOW_MS}
                                 WHERE id = ? AND user_id = ?
                             `).bind(
                                 e.date, title, e.type, amount, reason,
@@ -688,8 +708,7 @@ export default {
 
         // SECURITY: Constant-time comparison to prevent timing attacks
         // Always hash password even if user not found to prevent timing-based enumeration
-        const dummyHash = `pbkdf2$${CONSTANTS.PBKDF2_ITERATIONS}$${'0'.repeat(32)}$${'0'.repeat(64)}`; // PBKDF2 dummy hash for timing safety
-        const hashToCompare = user ? user.password_hash : dummyHash;
+        const hashToCompare = user ? user.password_hash : DUMMY_PASSWORD_HASH;
         const isValid = await this.verifyPassword(password, hashToCompare);
 
         if (!user || !isValid) {
@@ -763,7 +782,7 @@ export default {
             // 1. Try Insert (Safe) - Only for NEW entries
             const insertStmt = env.DB.prepare(`
                 INSERT OR IGNORE INTO entries (id, user_id, date, title, type, amount, reason, highlight, pinned, has_image, image_data, timestamp, last_synced)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(strftime('%s', 'now') AS INTEGER))
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${SQL_NOW_MS})
             `);
 
             // 2. Update metadata ONLY (PRESERVE existing image_data)
@@ -777,7 +796,7 @@ export default {
                 highlight=?, pinned=?,
                 has_image=CASE WHEN image_data IS NOT NULL AND image_data != '' THEN 1 ELSE 0 END,
                 timestamp=?,
-                last_synced=CAST(strftime('%s', 'now') AS INTEGER)
+                last_synced=${SQL_NOW_MS}
                 WHERE id = ? AND user_id = ?
             `);
 
@@ -787,7 +806,7 @@ export default {
                 date=?, title=?, type=?, amount=?, reason=?, 
                 highlight=?, pinned=?, has_image=?, 
                 image_data=?, timestamp=?,
-                last_synced=CAST(strftime('%s', 'now') AS INTEGER)
+                last_synced=${SQL_NOW_MS}
                 WHERE id = ? AND user_id = ?
             `);
 
@@ -931,7 +950,7 @@ export default {
 
             // Strict check: if payload has version, it must match.
             // If payload has NO version (old token), it is valid ONLY if DB version is default (1 or null)
-            if (payload.v) {
+            if (payload.v !== undefined && payload.v !== null) {
                 if (payload.v !== currentVersion) return null; // Invalidated
             } else {
                 // Legacy token. If user has logged out all (version > 1), this should fail.
@@ -1085,6 +1104,7 @@ export default {
             if (parts.length !== 4) return false;
 
             const [, iterations, salt, hash] = parts;
+            if (!/^\d+$/.test(iterations)) return false;
             const iterationCount = parseInt(iterations, 10);
             if (!Number.isFinite(iterationCount) || iterationCount < 1 || iterationCount > 2000000 ||
                 !/^[0-9a-f]{32}$/i.test(salt) || !/^[0-9a-f]{64}$/i.test(hash)) {
@@ -1137,8 +1157,13 @@ export default {
         // LEGACY: Support old SHA-256 hashes (for migration period)
         // This allows existing users to still log in
         // Their password will be upgraded to PBKDF2 on next login (handled in login endpoint)
+        // SECURITY: Perform the same PBKDF2 work as other branches in parallel so
+        // legacy accounts cannot be enumerated by timing differences.
         const msgBuffer = new TextEncoder().encode(password);
-        const hashBuffer = await crypto.subtle.digest('SHA-256', msgBuffer);
+        const [hashBuffer] = await Promise.all([
+            crypto.subtle.digest('SHA-256', msgBuffer),
+            this.verifyPassword(password, DUMMY_PASSWORD_HASH)
+        ]);
         const computedHash = Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('');
         return this.constantTimeCompare(computedHash, storedHash);
     },

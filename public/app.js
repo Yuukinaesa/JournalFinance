@@ -49,6 +49,8 @@ if (isIOS && !isStandalone) {
 
 window.app = {
     STORAGE_KEY: 'journalFinanceData',
+    MAX_RESTORE_FILE_BYTES: 100 * 1024 * 1024,
+    _modalFocusOrigins: {},
     deleteTargetId: null,
     closeTimeout: null,
     db: new OptimizedJournalDB(),
@@ -453,6 +455,11 @@ window.app = {
     async restoreData(input) {
         const file = input.files[0];
         if (!file) return;
+        if (file.size > this.MAX_RESTORE_FILE_BYTES) {
+            input.value = '';
+            await this.showAlert('File Terlalu Besar', 'Ukuran file backup melebihi batas maksimal 100 MB.');
+            return;
+        }
 
         const confirmed = await this.showConfirm('Restore Data', 'PERINGATAN: Restore akan MENGHAPUS semua data saat ini. Lanjut?');
         if (!confirmed) {
@@ -979,11 +986,11 @@ window.app = {
         const user = Auth.getUser();
 
         // 1. Theme Init (localStorage for instant paint, cloud for truth)
-        if (user && user.preferences && user.preferences.theme) {
+        if (user && user.preferences && (user.preferences.theme === 'dark' || user.preferences.theme === 'light')) {
             savedTheme = user.preferences.theme;
             localStorage.setItem('theme', savedTheme);
         }
-        savedTheme = savedTheme || 'light';
+        savedTheme = savedTheme === 'dark' ? 'dark' : 'light';
         document.body.setAttribute('data-theme', savedTheme);
         if (document.getElementById('themeToggle')) {
             this.updateThemeIcon(savedTheme);
@@ -1025,7 +1032,7 @@ window.app = {
         let changed = false;
 
         // 1. Theme
-        if (prefs.theme) {
+        if (prefs.theme === 'dark' || prefs.theme === 'light') {
             const currentTheme = document.body.getAttribute('data-theme');
             if (currentTheme !== prefs.theme) {
                 document.body.setAttribute('data-theme', prefs.theme);
@@ -1220,21 +1227,24 @@ window.app = {
             if (event.target === logoutModal) this.closeLogoutModal();
         });
 
-        // Keyboard: Escape to close modals, Tab trap inside entry modal (Accessibility)
+        // Keyboard: Escape to close modals, Tab trap inside managed app modals (Accessibility)
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Tab') {
-                const openEntryModal = document.getElementById('entryModal');
-                if (openEntryModal && openEntryModal.classList.contains('open')) {
-                    const focusables = Array.from(openEntryModal.querySelectorAll(
+                const managedIds = ['entryModal', 'deleteModal', 'resetModal', 'logoutModal'];
+                const openManagedModal = managedIds
+                    .map(id => document.getElementById(id))
+                    .find(el => el && el.classList.contains('open'));
+                if (openManagedModal) {
+                    const focusables = Array.from(openManagedModal.querySelectorAll(
                         'button:not([disabled]), input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
                     )).filter(el => el.offsetParent !== null || el === document.activeElement);
                     if (focusables.length > 0) {
                         const first = focusables[0];
                         const last = focusables[focusables.length - 1];
-                        if (e.shiftKey && (document.activeElement === first || !openEntryModal.contains(document.activeElement))) {
+                        if (e.shiftKey && (document.activeElement === first || !openManagedModal.contains(document.activeElement))) {
                             e.preventDefault();
                             last.focus();
-                        } else if (!e.shiftKey && (document.activeElement === last || !openEntryModal.contains(document.activeElement))) {
+                        } else if (!e.shiftKey && (document.activeElement === last || !openManagedModal.contains(document.activeElement))) {
                             e.preventDefault();
                             first.focus();
                         }
@@ -1582,13 +1592,38 @@ window.app = {
 
     // --- Modals & Actions ---
 
+    _openManagedModal(modalId, initialFocusId = null) {
+        const modal = document.getElementById(modalId);
+        if (!modal) return null;
+        if (!this._modalFocusOrigins) this._modalFocusOrigins = {};
+        this._modalFocusOrigins[modalId] = document.activeElement;
+        modal.classList.add('open');
+        const focusEl = (initialFocusId ? document.getElementById(initialFocusId) : null) ||
+            modal.querySelector('button:not([disabled]), input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])');
+        if (focusEl && typeof focusEl.focus === 'function') {
+            focusEl.focus();
+        }
+        return modal;
+    },
+
+    _closeManagedModal(modalId) {
+        const modal = document.getElementById(modalId);
+        if (!modal) return;
+        modal.classList.remove('open');
+        const origin = this._modalFocusOrigins ? this._modalFocusOrigins[modalId] : null;
+        if (this._modalFocusOrigins) delete this._modalFocusOrigins[modalId];
+        if (origin && typeof origin.focus === 'function' && document.contains(origin)) {
+            origin.focus();
+        }
+    },
+
     initiateDelete(id) {
         this.deleteTargetId = id;
-        document.getElementById('deleteModal').classList.add('open');
+        this._openManagedModal('deleteModal', 'cancelDeleteBtn');
     },
 
     closeDeleteModal() {
-        document.getElementById('deleteModal').classList.remove('open');
+        this._closeManagedModal('deleteModal');
         this.deleteTargetId = null;
     },
 
@@ -1630,7 +1665,6 @@ window.app = {
     },
 
     initiateReset() {
-        const modal = document.getElementById('resetModal');
         const input = document.getElementById('resetConfirmInput');
         const btn = document.getElementById('btnConfirmReset');
 
@@ -1640,12 +1674,11 @@ window.app = {
         btn.style.cursor = 'not-allowed';
         btn.style.boxShadow = 'none';
 
-        setTimeout(() => input.focus(), 100);
-        modal.classList.add('open');
+        this._openManagedModal('resetModal', 'resetConfirmInput');
     },
 
     closeResetModal() {
-        document.getElementById('resetModal').classList.remove('open');
+        this._closeManagedModal('resetModal');
     },
 
     async confirmReset() {
@@ -1695,11 +1728,11 @@ window.app = {
     // --- Logout Logic ---
 
     initiateLogout() {
-        document.getElementById('logoutModal').classList.add('open');
+        this._openManagedModal('logoutModal', 'cancelLogoutBtn');
     },
 
     closeLogoutModal() {
-        document.getElementById('logoutModal').classList.remove('open');
+        this._closeManagedModal('logoutModal');
     },
 
     confirmLogout() {
@@ -1991,6 +2024,10 @@ window.app = {
             const validTypes = ['saham', 'kripto', 'barang', 'peristiwa', 'lainnya'];
             const typeClass = validTypes.includes(item.type) ? item.type : 'lainnya';
             const dateSafe = this.escapeHtml(this.formatDate(item.date));
+            const numericAmount = Number(item.amount);
+            const amountBadge = Number.isFinite(numericAmount) && numericAmount !== 0
+                ? `<span class="card-badge" style="background:var(--bg-glass);color:var(--text-main);border:1px solid var(--border-color);">${new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR' }).format(numericAmount)}</span>`
+                : '';
 
             card.className = `journal-card ${item.highlight ? 'highlighted' : ''}`;
 
@@ -2002,7 +2039,7 @@ window.app = {
                           <h3 class="card-title">${titleSafe}</h3>
                           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                             <span class="card-badge badge-${typeClass}">${typeSafe}</span>
-                            ${item.amount ? `<span class="card-badge" style="background:var(--bg-glass);color:var(--text-main);border:1px solid var(--border-color);">${new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR' }).format(item.amount)}</span>` : ''}
+                            ${amountBadge}
                           </div>
                       </div>
                      <div class="card-actions">
@@ -2209,25 +2246,11 @@ window.app = {
             this.clearImage(false);
             this.pendingImageClear = false;
         }
-        const modal = document.getElementById('entryModal');
-        if (!modal) return;
-        this._entryModalPreviousFocus = document.activeElement;
-        modal.classList.add('open');
-        const focusTarget = document.getElementById('entryTitle') || modal.querySelector('button, input, select, textarea');
-        if (focusTarget && typeof focusTarget.focus === 'function') {
-            focusTarget.focus();
-        }
+        this._openManagedModal('entryModal', 'entryTitle');
     },
 
     closeModal() {
-        const modal = document.getElementById('entryModal');
-        if (!modal) return;
-        modal.classList.remove('open');
-        const previousFocus = this._entryModalPreviousFocus;
-        this._entryModalPreviousFocus = null;
-        if (previousFocus && typeof previousFocus.focus === 'function' && document.contains(previousFocus)) {
-            previousFocus.focus();
-        }
+        this._closeManagedModal('entryModal');
     },
 
     showToast(msg) {
