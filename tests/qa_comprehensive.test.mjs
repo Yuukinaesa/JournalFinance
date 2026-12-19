@@ -19,6 +19,7 @@ class MockD1Database {
     constructor() {
         this.users = [];
         this.entries = [];
+        this.refreshTokens = [];
         this.lastId = 0;
     }
 
@@ -74,8 +75,50 @@ class MockD1Database {
             if (user) {
                 if (lowerSql.includes('token_version')) user.token_version = (user.token_version || 1) + 1;
                 if (lowerSql.includes('password_hash')) user.password_hash = bindings[0];
+                if (lowerSql.includes('json_patch')) {
+                    let base = {};
+                    try {
+                        const parsed = user.preferences ? JSON.parse(user.preferences) : {};
+                        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) base = parsed;
+                    } catch { base = {}; }
+                    user.preferences = JSON.stringify({ ...base, ...JSON.parse(bindings[0]) });
+                }
             }
             return { meta: { changes: 1 } };
+        }
+
+        if (lowerSql.startsWith('insert into refresh_tokens')) {
+            const [jti, user_id, token_hash, expires_at] = bindings;
+            this.refreshTokens.push({ jti, user_id, token_hash, expires_at, revoked: 0, replaced_by: null });
+            return { meta: { changes: 1 } };
+        }
+
+        if (lowerSql.startsWith('select') && lowerSql.includes('from refresh_tokens')) {
+            const row = this.refreshTokens.find(t => t.jti === bindings[0]) || null;
+            return mode === 'first' ? row : { results: row ? [row] : [] };
+        }
+
+        if (lowerSql.startsWith('update refresh_tokens')) {
+            if (lowerSql.includes('where jti =')) {
+                const [newJti, oldJti] = bindings;
+                const row = this.refreshTokens.find(t => t.jti === oldJti && !t.revoked);
+                if (!row) return { meta: { changes: 0 } };
+                row.revoked = 1;
+                row.replaced_by = newJti;
+                return { meta: { changes: 1 } };
+            }
+            if (lowerSql.includes('where user_id =')) {
+                const userId = bindings[0];
+                let changes = 0;
+                for (const row of this.refreshTokens) {
+                    if (row.user_id === userId && !row.revoked) {
+                        row.revoked = 1;
+                        changes++;
+                    }
+                }
+                return { meta: { changes } };
+            }
+            return { meta: { changes: 0 } };
         }
 
         // --- ENTRY OPERATIONS ---

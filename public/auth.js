@@ -455,9 +455,8 @@ class Auth {
         if (!this.isAuthenticated()) return;
         try {
             // Merge with existing preferences so we don't overwrite
-            const user = this.getUser();
-            const currentPrefs = user && user.preferences ? user.preferences : {};
-            const mergedPrefs = { ...currentPrefs, ...preferences };
+            // Send only the partial patch; the server merges atomically per key across devices.
+            const mergedPrefs = { ...preferences };
 
             const res = await fetchWithTimeout(`${API_CONFIG.BASE_URL}/api/user/preferences`, {
                 method: 'PUT',

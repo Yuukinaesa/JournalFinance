@@ -198,8 +198,8 @@ export default {
                 if (path === '/api/auth/register' && method === 'POST') return await this.register(request, env, corsHeaders);
                 if (path === '/api/auth/login' && method === 'POST') return await this.login(request, env, corsHeaders);
 
-                // REFRESH TOKEN ENDPOINT - Get new access token using refresh token
-                if (path === '/api/auth/refresh' && method === 'POST') {
+                        // REFRESH TOKEN ENDPOINT - Rotating refresh token with reuse detection
+                        if (path === '/api/auth/refresh' && method === 'POST') {
                     try {
                         const body = await request.json();
                         const refreshToken = body && typeof body === 'object' && !Array.isArray(body) ? body.refreshToken : null;
@@ -244,7 +244,67 @@ export default {
                             });
                         }
 
+                        const nowSec = Math.floor(Date.now() / 1000);
+                        const tokenHash = await this.sha256Hex(refreshToken);
+                        const oldJti = typeof payload.jti === 'string' && payload.jti ? payload.jti : null;
+
+                        // Rotating tokens issued after migration have a jti row. Legacy tokens without
+                        // jti are accepted once and rotated into the tracked system.
+                        if (oldJti) {
+                            const stored = await env.DB.prepare(
+                                'SELECT jti, user_id, token_hash, expires_at, revoked, replaced_by FROM refresh_tokens WHERE jti = ?'
+                            ).bind(oldJti).first();
+
+                            if (!stored) {
+                                return new Response(JSON.stringify({ error: 'Invalid or expired refresh token' }), {
+                                    status: 401,
+                                    headers: corsHeaders
+                                });
+                            }
+
+                            if (stored.user_id !== user.id) {
+                                return new Response(JSON.stringify({ error: 'Invalid or expired refresh token' }), {
+                                    status: 401,
+                                    headers: corsHeaders
+                                });
+                            }
+
+                            const hashMatches = this.constantTimeCompare(stored.token_hash, tokenHash);
+                            if (!hashMatches) {
+                                return new Response(JSON.stringify({ error: 'Invalid or expired refresh token' }), {
+                                    status: 401,
+                                    headers: corsHeaders
+                                });
+                            }
+
+                            if (stored.revoked) {
+                                // Reuse of an already-rotated/revoked token: assume theft, kill the session family.
+                                await env.DB.batch([
+                                    env.DB.prepare('UPDATE users SET token_version = IFNULL(token_version, 1) + 1 WHERE id = ?').bind(user.id),
+                                    env.DB.prepare('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0').bind(user.id)
+                                ]);
+                                console.warn(JSON.stringify({
+                                    event: 'AUTH_REFRESH_REUSE_DETECTED',
+                                    userId: user.id,
+                                    email: this.maskEmail(user.email),
+                                    timestamp: Date.now()
+                                }));
+                                return new Response(JSON.stringify({ error: 'Invalid or expired refresh token' }), {
+                                    status: 401,
+                                    headers: corsHeaders
+                                });
+                            }
+
+                            if (typeof stored.expires_at !== 'number' || stored.expires_at <= nowSec) {
+                                return new Response(JSON.stringify({ error: 'Invalid or expired refresh token' }), {
+                                    status: 401,
+                                    headers: corsHeaders
+                                });
+                            }
+                        }
+
                         // Issue new access token + rotated refresh token
+                        const newJti = crypto.randomUUID();
                         const newTokenPayload = {
                             id: user.id,
                             email: user.email,
@@ -252,7 +312,36 @@ export default {
                             v: currentVersion
                         };
                         const newAccessToken = await this.signToken(newTokenPayload, env.JWT_SECRET, 'access');
-                        const newRefreshToken = await this.signToken(newTokenPayload, env.JWT_SECRET, 'refresh');
+                        const newRefreshToken = await this.signToken({ ...newTokenPayload, jti: newJti }, env.JWT_SECRET, 'refresh');
+                        const newHash = await this.sha256Hex(newRefreshToken);
+                        const newExpiresAt = nowSec + CONSTANTS.JWT_REFRESH_TOKEN_EXPIRE_SEC;
+
+                        // Atomically consume the old token (conditional update prevents concurrent reuse).
+                        if (oldJti) {
+                            const consumed = await env.DB.prepare(
+                                'UPDATE refresh_tokens SET revoked = 1, replaced_by = ? WHERE jti = ? AND revoked = 0'
+                            ).bind(newJti, oldJti).run();
+                            if (!consumed || !consumed.meta || consumed.meta.changes !== 1) {
+                                await env.DB.batch([
+                                    env.DB.prepare('UPDATE users SET token_version = IFNULL(token_version, 1) + 1 WHERE id = ?').bind(user.id),
+                                    env.DB.prepare('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0').bind(user.id)
+                                ]);
+                                console.warn(JSON.stringify({
+                                    event: 'AUTH_REFRESH_REUSE_DETECTED',
+                                    userId: user.id,
+                                    email: this.maskEmail(user.email),
+                                    timestamp: Date.now()
+                                }));
+                                return new Response(JSON.stringify({ error: 'Invalid or expired refresh token' }), {
+                                    status: 401,
+                                    headers: corsHeaders
+                                });
+                            }
+                        }
+
+                        await env.DB.prepare(
+                            'INSERT INTO refresh_tokens (jti, user_id, token_hash, expires_at, revoked) VALUES (?, ?, ?, ?, 0)'
+                        ).bind(newJti, user.id, newHash, newExpiresAt).run();
 
                         console.log(JSON.stringify({ event: 'AUTH_REFRESH_SUCCESS', userId: user.id, email: this.maskEmail(user.email), timestamp: Date.now() }));
                         return new Response(JSON.stringify({
@@ -279,7 +368,10 @@ export default {
                     const user = await this.verifyAuth(request, env);
                     if (!user) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: corsHeaders });
 
-                    await env.DB.prepare('UPDATE users SET token_version = IFNULL(token_version, 1) + 1 WHERE id = ?').bind(user.id).run();
+                    await env.DB.batch([
+                        env.DB.prepare('UPDATE users SET token_version = IFNULL(token_version, 1) + 1 WHERE id = ?').bind(user.id),
+                        env.DB.prepare('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0').bind(user.id)
+                    ]);
                     console.log(JSON.stringify({ event: 'AUTH_LOGOUT_ALL', userId: user.id, email: this.maskEmail(user.email), timestamp: Date.now() }));
                     return new Response(JSON.stringify({ success: true, message: 'All sessions invalidated' }), { headers: corsHeaders });
                 }
@@ -344,11 +436,37 @@ export default {
                             return new Response(JSON.stringify({ error: 'Invalid preferences format' }), { status: 400, headers: corsHeaders });
                         }
 
-                        await env.DB.prepare('UPDATE users SET preferences = ? WHERE id = ?')
-                            .bind(prefString, user.id)
-                            .run();
+                        // SERVER-SIDE MERGE: partial preference updates from multiple devices are
+                        // applied atomically with json_patch so devices cannot overwrite each other's keys.
+                        const mergePatch = JSON.stringify(parsedPreferences);
+                        await env.DB.prepare(`
+                            UPDATE users SET preferences = json_patch(
+                                CASE
+                                    WHEN json_valid(preferences) THEN
+                                        CASE WHEN json_type(preferences) = 'object' THEN preferences ELSE '{}' END
+                                    ELSE '{}'
+                                END,
+                                ?
+                            ) WHERE id = ?
+                        `).bind(mergePatch, user.id).run();
 
-                        return new Response(JSON.stringify({ success: true, preferences: parsedPreferences }), { headers: corsHeaders });
+                        let mergedPreferences = parsedPreferences;
+                        try {
+                            const updated = await env.DB.prepare('SELECT preferences FROM users WHERE id = ?')
+                                .bind(user.id)
+                                .first();
+                            if (updated && updated.preferences) {
+                                const parsed = JSON.parse(updated.preferences);
+                                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                                    mergedPreferences = parsed;
+                                }
+                            }
+                        } catch {
+                            // Fallback to client patch if read-back fails; write already succeeded.
+                            mergedPreferences = parsedPreferences;
+                        }
+
+                        return new Response(JSON.stringify({ success: true, preferences: mergedPreferences }), { headers: corsHeaders });
                     } catch {
                         return new Response(JSON.stringify({ error: 'Invalid data' }), { status: 400, headers: corsHeaders });
                     }
@@ -734,10 +852,15 @@ export default {
         // Get current token version, default to 1 if null
         const tokenVersion = user.token_version || 1;
 
-        // Generate BOTH access and refresh tokens
+        // Generate BOTH access and refresh tokens (refresh token is tracked for rotation/revocation)
         const tokenPayload = { id: user.id, email: user.email, username: user.username, v: tokenVersion };
+        const refreshJti = crypto.randomUUID();
         const accessToken = await this.signToken(tokenPayload, secret, 'access');
-        const refreshToken = await this.signToken(tokenPayload, secret, 'refresh');
+        const refreshToken = await this.signToken({ ...tokenPayload, jti: refreshJti }, secret, 'refresh');
+        const refreshExpiresAt = Math.floor(Date.now() / 1000) + CONSTANTS.JWT_REFRESH_TOKEN_EXPIRE_SEC;
+        await env.DB.prepare(
+            'INSERT INTO refresh_tokens (jti, user_id, token_hash, expires_at, revoked) VALUES (?, ?, ?, ?, 0)'
+        ).bind(refreshJti, user.id, await this.sha256Hex(refreshToken), refreshExpiresAt).run();
 
         console.log(JSON.stringify({ event: 'AUTH_LOGIN_SUCCESS', userId: user.id, email: this.maskEmail(user.email), username: this.maskUsername(user.username), timestamp: Date.now() }));
         return new Response(JSON.stringify({
@@ -1234,6 +1357,12 @@ export default {
      * Access tokens: 90 days (7776000 seconds)
      * Refresh tokens: 90 days (7776000 seconds)
      */
+    async sha256Hex(value) {
+        const data = new TextEncoder().encode(String(value));
+        const digest = await crypto.subtle.digest('SHA-256', data);
+        return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+    },
+
     async signToken(payload, secret, tokenType = 'access') {
         const header = this.base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
 

@@ -8,6 +8,7 @@ class MockD1Database {
     constructor() {
         this.users = [];
         this.entries = [];
+        this.refreshTokens = [];
         this.lastId = 0;
         this.clock = 1700000000000;
     }
@@ -51,9 +52,51 @@ class MockD1Database {
             if (user) {
                 if (lowerSql.includes('token_version')) user.token_version = (user.token_version || 1) + 1;
                 if (lowerSql.includes('password_hash')) user.password_hash = bindings[0];
-                if (lowerSql.includes('preferences')) user.preferences = bindings[0];
+                if (lowerSql.includes('json_patch')) {
+                    let base = {};
+                    try {
+                        const parsed = user.preferences ? JSON.parse(user.preferences) : {};
+                        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) base = parsed;
+                    } catch { base = {}; }
+                    const patch = JSON.parse(bindings[0]);
+                    user.preferences = JSON.stringify({ ...base, ...patch });
+                }
             }
             return { meta: { changes: user ? 1 : 0 } };
+        }
+
+        if (lowerSql.startsWith('insert into refresh_tokens')) {
+            const [jti, user_id, token_hash, expires_at] = bindings;
+            this.refreshTokens.push({ jti, user_id, token_hash, expires_at, revoked: 0, replaced_by: null });
+            return { meta: { changes: 1 } };
+        }
+
+        if (lowerSql.startsWith('select') && lowerSql.includes('from refresh_tokens')) {
+            const row = this.refreshTokens.find(t => t.jti === bindings[0]) || null;
+            return mode === 'first' ? row : { results: row ? [row] : [] };
+        }
+
+        if (lowerSql.startsWith('update refresh_tokens')) {
+            if (lowerSql.includes('where jti =')) {
+                const [newJti, oldJti] = bindings;
+                const row = this.refreshTokens.find(t => t.jti === oldJti && !t.revoked);
+                if (!row) return { meta: { changes: 0 } };
+                row.revoked = 1;
+                row.replaced_by = newJti;
+                return { meta: { changes: 1 } };
+            }
+            if (lowerSql.includes('where user_id =')) {
+                const userId = bindings[0];
+                let changes = 0;
+                for (const row of this.refreshTokens) {
+                    if (row.user_id === userId && !row.revoked) {
+                        row.revoked = 1;
+                        changes++;
+                    }
+                }
+                return { meta: { changes } };
+            }
+            return { meta: { changes: 0 } };
         }
 
         if (lowerSql.startsWith('insert or ignore into entries')) {
@@ -489,6 +532,71 @@ async function run() {
         assert.deepEqual((await good.json()).preferences, { theme: 'dark', excludedTxts: ['a'] });
         const getGood = await worker.fetch(req('GET', '/api/user/preferences', null, auth), env, ctx);
         assert.deepEqual((await getGood.json()).preferences, { theme: 'dark', excludedTxts: ['a'] });
+    });
+
+    await test('Preferences merge per key across devices (no lost updates)', async () => {
+        const env = makeEnv();
+        const { token } = await registerAndLogin(env, 'multidevice@example.com', 'multidevice');
+        const auth = { Authorization: `Bearer ${token}` };
+
+        // Device A changes theme
+        const a = await worker.fetch(req('PUT', '/api/user/preferences', { preferences: { theme: 'dark' } }, auth), env, ctx);
+        assert.equal(a.status, 200);
+        assert.deepEqual((await a.json()).preferences, { theme: 'dark' });
+
+        // Device B only sends its own changed key (excludedExports)
+        const b = await worker.fetch(req('PUT', '/api/user/preferences', { preferences: { excludedExports: ['entry_1'] } }, auth), env, ctx);
+        assert.equal(b.status, 200);
+        const merged = (await b.json()).preferences;
+        assert.deepEqual(merged, { theme: 'dark', excludedExports: ['entry_1'] });
+
+        // Device A later changes another key; earlier keys stay intact
+        const c = await worker.fetch(req('PUT', '/api/user/preferences', { preferences: { excludedTxts: ['entry_2'] } }, auth), env, ctx);
+        assert.equal(c.status, 200);
+        assert.deepEqual((await c.json()).preferences, {
+            theme: 'dark',
+            excludedExports: ['entry_1'],
+            excludedTxts: ['entry_2']
+        });
+        const get = await worker.fetch(req('GET', '/api/user/preferences', null, auth), env, ctx);
+        assert.deepEqual((await get.json()).preferences, {
+            theme: 'dark',
+            excludedExports: ['entry_1'],
+            excludedTxts: ['entry_2']
+        });
+    });
+
+    await test('Refresh token rotation detects reuse and revokes session family', async () => {
+        const env = makeEnv();
+        const { refreshToken, token } = await registerAndLogin(env, 'rotation@example.com', 'rotationuser');
+
+        // Normal rotation succeeds and returns a new refresh token
+        const first = await worker.fetch(req('POST', '/api/auth/refresh', { refreshToken }), env, ctx);
+        assert.equal(first.status, 200);
+        const rotated = await first.json();
+        assert.ok(rotated.refreshToken);
+        assert.notEqual(rotated.refreshToken, refreshToken);
+        assert.equal(env.DB.refreshTokens.filter(t => !t.revoked).length, 1);
+
+        // Old access token still valid until token version changes
+        const beforeReuse = await worker.fetch(req('GET', '/api/entries', null, { Authorization: `Bearer ${rotated.accessToken}` }), env, ctx);
+        assert.equal(beforeReuse.status, 200);
+
+        // Reusing the old token is rejected and kills the whole session family
+        const reuse = await worker.fetch(req('POST', '/api/auth/refresh', { refreshToken }), env, ctx);
+        assert.equal(reuse.status, 401);
+        assert.equal(env.DB.refreshTokens.filter(t => !t.revoked).length, 0);
+        assert.equal(env.DB.users.find(u => u.email === 'rotation@example.com').token_version, 2);
+
+        // Newly rotated refresh token and access token are now invalidated
+        const afterReuseRefresh = await worker.fetch(req('POST', '/api/auth/refresh', { refreshToken: rotated.refreshToken }), env, ctx);
+        assert.equal(afterReuseRefresh.status, 401);
+        const afterReuseAccess = await worker.fetch(req('GET', '/api/entries', null, { Authorization: `Bearer ${rotated.accessToken}` }), env, ctx);
+        assert.equal(afterReuseAccess.status, 401);
+
+        // Original pre-rotation token is also invalid
+        const oldAccess = await worker.fetch(req('GET', '/api/entries', null, { Authorization: `Bearer ${token}` }), env, ctx);
+        assert.equal(oldAccess.status, 401);
     });
 
     await test('Bulk sync derives has_image from actual image data', async () => {
