@@ -16,12 +16,21 @@ document.addEventListener('DOMContentLoaded', () => {
 async function handleRegister(e) {
     e.preventDefault();
 
-    const email = document.getElementById('email').value;
-    const username = document.getElementById('username').value;
+    const email = document.getElementById('email').value.trim();
+    const username = document.getElementById('username').value.trim();
     const password = document.getElementById('password').value;
+
+    if (!email) {
+        AuthUI.showToast('Email harus diisi');
+        return;
+    }
 
     if (!username) {
         AuthUI.showToast('Username harus diisi');
+        return;
+    }
+    if (username.length < 3) {
+        AuthUI.showToast('Username minimal 3 karakter');
         return;
     }
 
@@ -36,6 +45,7 @@ async function handleRegister(e) {
     // Loading
     btn.innerHTML = 'Mendaftarkan...';
     btn.disabled = true;
+    btn.style.opacity = '0.7';
 
     try {
         await Auth.register(email, password, username);
@@ -47,9 +57,15 @@ async function handleRegister(e) {
 
     } catch (err) {
         console.error(err);
-        AuthUI.showToast('Gagal daftar: ' + (err.message || 'Error'));
+        const message = err && err.message ? err.message : '';
+        if (err && (err.name === 'AbortError' || /timeout/i.test(message) || message === 'Failed to fetch' || /network/i.test(message))) {
+            AuthUI.showToast('Gagal terhubung ke server. Periksa koneksi internet lalu coba lagi.');
+        } else {
+            AuthUI.showToast('Gagal daftar: ' + (message || 'Terjadi kesalahan'));
+        }
 
         btn.innerHTML = originalText;
         btn.disabled = false;
+        btn.style.opacity = '1';
     }
 }

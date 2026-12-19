@@ -1,0 +1,389 @@
+import worker from '../backend/worker.js';
+import assert from 'node:assert/strict';
+
+globalThis.rateLimiter = new Map();
+globalThis.rateLimiterLastCleanup = Date.now();
+
+class MockD1Database {
+    constructor() {
+        this.users = [];
+        this.entries = [];
+        this.lastId = 0;
+    }
+    prepare(query) {
+        return new MockStatement(this, query);
+    }
+    async batch(stmts) {
+        const results = [];
+        for (const stmt of stmts) results.push(await stmt.run());
+        return results;
+    }
+    _execute(sql, bindings, mode) {
+        const lowerSql = sql.toLowerCase().trim().replace(/\s+/g, ' ');
+
+        if (lowerSql.startsWith('insert into users')) {
+            const [email, username, password_hash] = bindings;
+            if (this.users.find(u => u.username === username)) throw new Error('UNIQUE constraint failed: users.username');
+            if (this.users.find(u => u.email === email)) throw new Error('UNIQUE constraint failed: users.email');
+            const id = ++this.lastId;
+            const newUser = { id, email, username, password_hash, token_version: 1, preferences: null };
+            this.users.push(newUser);
+            return { meta: { last_row_id: id } };
+        }
+
+        if (lowerSql.startsWith('select') && lowerSql.includes('from users')) {
+            let user = null;
+            if (lowerSql.includes('where id =')) {
+                user = this.users.find(u => u.id === bindings[0]);
+            } else if (lowerSql.includes('where email =')) {
+                user = this.users.find(u => u.email === bindings[0]);
+            } else if (lowerSql.includes('where username =')) {
+                user = this.users.find(u => u.username === bindings[0]);
+            }
+            if (mode === 'first') return user || null;
+            return { results: [user].filter(Boolean) };
+        }
+
+        if (lowerSql.startsWith('update users')) {
+            const id = bindings[bindings.length - 1];
+            const user = this.users.find(u => u.id === id);
+            if (user) {
+                if (lowerSql.includes('token_version')) user.token_version = (user.token_version || 1) + 1;
+                if (lowerSql.includes('password_hash')) user.password_hash = bindings[0];
+                if (lowerSql.includes('preferences')) user.preferences = bindings[0];
+            }
+            return { meta: { changes: user ? 1 : 0 } };
+        }
+
+        if (lowerSql.startsWith('insert or ignore into entries')) {
+            const [id, user_id, date, title, type, amount, reason, highlight, pinned, has_image, image_data, timestamp] = bindings;
+            if (!this.entries.find(e => e.id === id)) {
+                this.entries.push({
+                    id, user_id, date, title, type, amount, reason,
+                    highlight, pinned, has_image, image_data, timestamp, last_synced: 1000
+                });
+                return { meta: { changes: 1 } };
+            }
+            return { meta: { changes: 0 } };
+        }
+
+        if (lowerSql.startsWith('select') && lowerSql.includes('from entries')) {
+            if (lowerSql.includes('max(last_synced)')) {
+                const userId = bindings[0];
+                const userEntries = this.entries.filter(e => e.user_id === userId);
+                const stat = { latest_sync: 1000, total: userEntries.length };
+                return mode === 'first' ? stat : { results: [stat] };
+            }
+            let results = this.entries;
+            if (bindings.length === 2) {
+                results = results.filter(e => e.id === bindings[0] && e.user_id === bindings[1]);
+            } else if (bindings.length === 1) {
+                results = results.filter(e => e.user_id === bindings[0]);
+            }
+            if (mode === 'first') return results[0] || null;
+            return { results };
+        }
+
+        if (lowerSql.startsWith('update entries')) {
+            const userId = bindings[bindings.length - 1];
+            const id = bindings[bindings.length - 2];
+            const entry = this.entries.find(e => e.id === id && e.user_id === userId);
+            if (entry) {
+                entry.date = bindings[0];
+                entry.title = bindings[1];
+                entry.type = bindings[2];
+                entry.amount = bindings[3];
+                entry.reason = bindings[4];
+                if (bindings.length >= 12) {
+                    entry.highlight = bindings[5];
+                    entry.pinned = bindings[6];
+                    entry.has_image = bindings[7];
+                    entry.image_data = bindings[8];
+                    entry.timestamp = bindings[9];
+                } else {
+                    entry.timestamp = bindings[bindings.length - 3];
+                }
+            }
+            return { meta: { changes: entry ? 1 : 0 } };
+        }
+
+        if (lowerSql.startsWith('delete from entries')) {
+            const initialLen = this.entries.length;
+            if (lowerSql.includes('where id =')) {
+                this.entries = this.entries.filter(e => !(e.id === bindings[0] && e.user_id === bindings[1]));
+            } else if (lowerSql.includes('where user_id =')) {
+                this.entries = this.entries.filter(e => e.user_id !== bindings[0]);
+            }
+            return { meta: { changes: initialLen - this.entries.length } };
+        }
+
+        return { meta: { changes: 0 } };
+    }
+}
+
+class MockStatement {
+    constructor(db, sql, bindings = []) {
+        this.db = db;
+        this.sql = sql;
+        this.bindings = bindings;
+    }
+    bind(...args) {
+        return new MockStatement(this.db, this.sql, args);
+    }
+    async first() { return this.db._execute(this.sql, this.bindings, 'first'); }
+    async all() { return this.db._execute(this.sql, this.bindings, 'all'); }
+    async run() { return this.db._execute(this.sql, this.bindings, 'run'); }
+}
+
+function makeEnv(assetsOverride = null) {
+    return {
+        DB: new MockD1Database(),
+        JWT_SECRET: 'regression-secret-key-123',
+        ALLOWED_ORIGIN: 'https://qa.journalfinance.com',
+        ASSETS: assetsOverride || {
+            fetch: async (req) => {
+                if (req.url.endsWith('404.html')) return new Response('Not found page', { status: 200 });
+                return new Response('asset', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+            }
+        }
+    };
+}
+
+const ctx = { waitUntil: () => {}, passThroughOnException: () => {} };
+let ipCounter = 10;
+const nextIp = () => `10.0.0.${++ipCounter}`;
+
+function req(method, path, body = null, headers = {}) {
+    return new Request(`http://localhost${path}`, {
+        method,
+        headers: {
+            'Content-Type': 'application/json',
+            'CF-Connecting-IP': nextIp(),
+            ...headers
+        },
+        body: body === null ? null : (typeof body === 'string' ? body : JSON.stringify(body))
+    });
+}
+
+async function registerAndLogin(env, email, username) {
+    const password = 'StrongPass123';
+    const ip = nextIp();
+    const reg = await worker.fetch(req('POST', '/api/auth/register', { email, username, password }, { 'CF-Connecting-IP': ip }), env, ctx);
+    assert.equal(reg.status, 200, 'register should succeed');
+    const login = await worker.fetch(req('POST', '/api/auth/login', { email, password }, { 'CF-Connecting-IP': ip }), env, ctx);
+    assert.equal(login.status, 200, 'login should succeed');
+    const data = await login.json();
+    return { token: data.accessToken, refreshToken: data.refreshToken, userId: data.user.id };
+}
+
+async function test(name, fn) {
+    process.stdout.write(`Testing: ${name} ... `);
+    await fn();
+    console.log('✅ PASS');
+}
+
+async function run() {
+    if (globalThis.rateLimiter) globalThis.rateLimiter.clear();
+    if (globalThis.authRateLimiter) globalThis.authRateLimiter.clear();
+
+    await test('Static assets do not consume API rate limit', async () => {
+        const env = makeEnv();
+        if (globalThis.rateLimiter) globalThis.rateLimiter.clear();
+        const ip = '9.9.9.9';
+        for (let i = 0; i < 120; i++) {
+            const res = await worker.fetch(req('GET', '/favicon.png', null, { 'CF-Connecting-IP': ip }), env, ctx);
+            assert.equal(res.status, 200);
+        }
+        const health = await worker.fetch(req('GET', '/api/health', null, { 'CF-Connecting-IP': ip }), env, ctx);
+        assert.equal(health.status, 200, 'static asset burst must not exhaust API quota');
+
+        let blocked = false;
+        for (let i = 0; i < 105; i++) {
+            const res = await worker.fetch(req('GET', '/api/health', null, { 'CF-Connecting-IP': ip }), env, ctx);
+            if (res.status === 429) { blocked = true; break; }
+        }
+        assert.ok(blocked, 'API burst must still be rate limited');
+    });
+
+    await test('CORS preflight allows ETag sync headers', async () => {
+        const env = makeEnv();
+        const res = await worker.fetch(new Request('http://localhost/api/entries', {
+            method: 'OPTIONS',
+            headers: { Origin: 'https://qa.journalfinance.com' }
+        }), env, ctx);
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://qa.journalfinance.com');
+        assert.match(res.headers.get('Access-Control-Allow-Headers') || '', /If-None-Match/);
+        assert.match(res.headers.get('Access-Control-Expose-Headers') || '', /ETag/);
+    });
+
+    await test('ETag 304 response includes ETag and succeeds cross-origin', async () => {
+        const env = makeEnv();
+        const { token } = await registerAndLogin(env, 'etag@example.com', 'etaguser');
+        const list = await worker.fetch(req('GET', '/api/entries', null, {
+            Authorization: `Bearer ${token}`,
+            Origin: 'https://qa.journalfinance.com'
+        }), env, ctx);
+        assert.equal(list.status, 200);
+        const etag = list.headers.get('ETag');
+        assert.ok(etag);
+        const notModified = await worker.fetch(req('GET', '/api/entries', null, {
+            Authorization: `Bearer ${token}`,
+            'If-None-Match': etag
+        }), env, ctx);
+        assert.equal(notModified.status, 304);
+        assert.equal(notModified.headers.get('ETag'), etag);
+    });
+
+    await test('Null/array/malformed JSON payloads return 4xx (never 500)', async () => {
+        const env = makeEnv();
+        const { token } = await registerAndLogin(env, 'json@example.com', 'jsonuser');
+
+        const loginNull = await worker.fetch(req('POST', '/api/auth/login', 'null'), env, ctx);
+        assert.equal(loginNull.status, 401);
+
+        const regNull = await worker.fetch(req('POST', '/api/auth/register', 'null'), env, ctx);
+        assert.equal(regNull.status, 400);
+
+        const entryNull = await worker.fetch(req('POST', '/api/entries', 'null', { Authorization: `Bearer ${token}` }), env, ctx);
+        assert.equal(entryNull.status, 400);
+
+        const syncNull = await worker.fetch(req('POST', '/api/data/sync', 'null', { Authorization: `Bearer ${token}` }), env, ctx);
+        assert.equal(syncNull.status, 400);
+
+        const prefArray = await worker.fetch(req('PUT', '/api/user/preferences', { preferences: [1, 2] }, { Authorization: `Bearer ${token}` }), env, ctx);
+        assert.equal(prefArray.status, 400);
+
+        const malformed = await worker.fetch(req('POST', '/api/auth/login', '{bad json'), env, ctx);
+        assert.equal(malformed.status, 400);
+        assert.equal((await malformed.json()).error, 'Malformed JSON payload');
+    });
+
+    await test('Bulk sync skips impossible dates and nested garbage', async () => {
+        const env = makeEnv();
+        const { token } = await registerAndLogin(env, 'sync@example.com', 'syncuser');
+        const payload = {
+            entries: [
+                null,
+                'not-an-object',
+                { id: 'bad_date', date: '2026-02-31', title: 'Bad', type: 'saham', amount: 10, timestamp: Date.now() },
+                { id: 'good_1', date: '2026-02-28', title: 'Valid', type: 'saham', amount: 100, timestamp: Date.now() }
+            ]
+        };
+        const res = await worker.fetch(req('POST', '/api/data/sync', payload, { Authorization: `Bearer ${token}` }), env, ctx);
+        assert.equal(res.status, 200);
+        assert.ok(env.DB.entries.find(e => e.id === 'good_1'));
+        assert.equal(env.DB.entries.find(e => e.id === 'bad_date'), undefined);
+    });
+
+    await test('JWT signing handles UTF-8 and rejects missing expiration', async () => {
+        const secret = 'jwt-utf8-secret';
+        const token = await worker.signToken({ id: 1, email: 'üser@example.com', username: 'user', v: 1 }, secret, 'access');
+        const payload = await worker.verifyToken(token, secret);
+        assert.equal(payload.email, 'üser@example.com');
+
+        // Hand-craft a correctly signed token WITHOUT exp
+        const header = worker.base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+        const body = worker.base64UrlEncode(JSON.stringify({ id: 1, email: 'a@b.com' }));
+        const signature = await worker.hmacSha256(`${header}.${body}`, secret);
+        await assert.rejects(() => worker.verifyToken(`${header}.${body}.${signature}`, secret), /Invalid token expiration/);
+
+        // Hand-craft alg:none token
+        const noneHeader = worker.base64UrlEncode(JSON.stringify({ alg: 'none', typ: 'JWT' }));
+        await assert.rejects(() => worker.verifyToken(`${noneHeader}.${body}.${signature}`, secret), /Invalid token header/);
+    });
+
+    await test('Malformed stored password hashes fail closed', async () => {
+        const cases = ['pbkdf2$abc$zz$zz', 'pbkdf2$100$nothex$nothex', 'pbkdf2$100$' + 'a'.repeat(32), '', null, undefined];
+        for (const hash of cases) {
+            assert.equal(await worker.verifyPassword('password123', hash), false);
+        }
+    });
+
+    await test('Duplicate username registration reports username conflict', async () => {
+        const env = makeEnv();
+        await registerAndLogin(env, 'first@example.com', 'sameuser');
+        const res = await worker.fetch(req('POST', '/api/auth/register', {
+            email: 'second@example.com',
+            username: 'sameuser',
+            password: 'StrongPass123'
+        }), env, ctx);
+        assert.equal(res.status, 400);
+        assert.equal((await res.json()).error, 'Username already taken');
+    });
+
+    await test('Base64 image validation checks the entire payload', async () => {
+        assert.equal(worker.isValidBase64Image('data:image/png;base64,' + btoa('hello')), true);
+        assert.equal(worker.isValidBase64Image('data:image/jpeg;base64,' + btoa('hello world')), true);
+        // Garbage in the middle (previously only first/last chars were checked)
+        assert.equal(worker.isValidBase64Image('data:image/png;base64,AAAA$AAA'), false);
+        assert.equal(worker.isValidBase64Image('data:image/png;base64,AAA AAAA'), false);
+        // Data after padding
+        assert.equal(worker.isValidBase64Image('data:image/png;base64,AA==AAAA'), false);
+        // Too much padding
+        assert.equal(worker.isValidBase64Image('data:image/png;base64,AAAA===='), false);
+        // Invalid length
+        assert.equal(worker.isValidBase64Image('data:image/png;base64,AAAAA'), false);
+        // Unsupported mime prefix
+        assert.equal(worker.isValidBase64Image('data:image/svg+xml;base64,AAAA'), false);
+    });
+
+    await test('Entry image flag stays consistent with image data', async () => {
+        const env = makeEnv();
+        const { token } = await registerAndLogin(env, 'img@example.com', 'imguser');
+        const auth = { Authorization: `Bearer ${token}` };
+        const baseEntry = { id: 'img_entry_1', date: '2026-05-01', type: 'saham', amount: 0, title: 'Foto', reason: '', highlight: false, pinned: false, timestamp: Date.now() };
+
+        // Provide image data while claiming hasImage=false -> server must store has_image=1
+        const create = await worker.fetch(req('POST', '/api/entries', {
+            ...baseEntry,
+            hasImage: false,
+            imageData: 'data:image/png;base64,' + btoa('hello')
+        }, auth), env, ctx);
+        assert.equal(create.status, 200);
+        let stored = env.DB.entries.find(e => e.id === 'img_entry_1');
+        assert.equal(stored.has_image, 1);
+        assert.ok(stored.image_data);
+
+        // Explicitly clear image with stale hasImage=true -> server must store has_image=0 and null data
+        const clear = await worker.fetch(req('POST', '/api/entries', {
+            ...baseEntry,
+            hasImage: true,
+            imageData: null
+        }, auth), env, ctx);
+        assert.equal(clear.status, 200);
+        stored = env.DB.entries.find(e => e.id === 'img_entry_1');
+        assert.equal(stored.has_image, 0);
+        assert.equal(stored.image_data, null);
+    });
+
+    await test('Static 404 fallback preserves 404 status', async () => {
+        const env = makeEnv({
+            fetch: async (request) => {
+                const url = typeof request === 'string' ? request : (request.url || String(request));
+                if (url.endsWith('404.html')) return new Response('Not found page', { status: 200 });
+                return new Response('missing', { status: 404 });
+            }
+        });
+        const res = await worker.fetch(req('GET', '/does-not-exist'), env, ctx);
+        assert.equal(res.status, 404);
+        assert.equal(await res.text(), 'Not found page');
+    });
+
+    await test('Worker 500 responses do not leak internal error details', async () => {
+        const env = makeEnv({
+            fetch: async () => { throw new Error('secret-internal-detail'); }
+        });
+        const res = await worker.fetch(req('GET', '/index.html'), env, ctx);
+        assert.equal(res.status, 500);
+        const text = await res.text();
+        assert.ok(!text.includes('secret-internal-detail'));
+    });
+
+    console.log('\n🎉 Security Regression Suite: all passed');
+}
+
+run().catch((err) => {
+    console.error('\n❌ Security Regression Suite failed:', err);
+    process.exit(1);
+});

@@ -19,8 +19,12 @@ document.addEventListener('DOMContentLoaded', () => {
 async function handleLogin(e) {
     e.preventDefault();
 
-    const email = document.getElementById('email').value;
+    const email = document.getElementById('email').value.trim();
     const password = document.getElementById('password').value;
+    if (!email || !password) {
+        AuthUI.showToast('Email dan password harus diisi.');
+        return;
+    }
     const btn = e.target.querySelector('button[type="submit"]');
     const originalText = btn.innerHTML;
 
@@ -42,10 +46,11 @@ async function handleLogin(e) {
 
     } catch (err) {
         console.error(err);
-        if (err.message === 'Failed to fetch') {
-            AuthUI.showToast('Gagal terhubung ke server. Periksa koneksi internet.');
+        const message = err && err.message ? err.message : '';
+        if (err && (err.name === 'AbortError' || /timeout/i.test(message) || message === 'Failed to fetch' || /network/i.test(message))) {
+            AuthUI.showToast('Gagal terhubung ke server. Periksa koneksi internet lalu coba lagi.');
         } else {
-            AuthUI.showToast(err.message || 'Login gagal.');
+            AuthUI.showToast(message || 'Login gagal.');
         }
 
         // Reset Button

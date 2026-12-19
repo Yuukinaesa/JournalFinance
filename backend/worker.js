@@ -75,7 +75,8 @@ export default {
         const corsHeaders = {
             'Access-Control-Allow-Origin': corsOrigin,
             'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS, DELETE',
-            'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+            'Access-Control-Allow-Headers': 'Content-Type, Authorization, If-None-Match',
+            'Access-Control-Expose-Headers': 'ETag',
             'Content-Type': 'application/json',
             'Cache-Control': 'no-store', // SECURITY: Prevent caching of authenticated responses
             'X-Content-Type-Options': 'nosniff',
@@ -102,23 +103,27 @@ export default {
         }
         const limiter = globalThis.rateLimiter;
 
-        const limitData = limiter.get(clientIp) || { count: 0, lastReset: currentTime };
+        // Only count API traffic. Static assets (run_worker_first = true) are
+        // normally served/cached by Cloudflare and must not burn the API quota.
+        if (path.startsWith('/api/')) {
+            const limitData = limiter.get(clientIp) || { count: 0, lastReset: currentTime };
 
-        // Reset every 60 seconds
-        if (currentTime - limitData.lastReset > CONSTANTS.RATE_LIMIT_WINDOW_MS) {
-            limitData.count = 0;
-            limitData.lastReset = currentTime;
-        }
+            // Reset every 60 seconds
+            if (currentTime - limitData.lastReset > CONSTANTS.RATE_LIMIT_WINDOW_MS) {
+                limitData.count = 0;
+                limitData.lastReset = currentTime;
+            }
 
-        limitData.count++;
-        limiter.set(clientIp, limitData);
+            limitData.count++;
+            limiter.set(clientIp, limitData);
 
-        if (limitData.count > CONSTANTS.RATE_LIMIT_MAX_REQUESTS) {
-            console.warn(JSON.stringify({ event: 'RATE_LIMIT_EXCEEDED', ip: this.maskIP(clientIp), path, count: limitData.count, timestamp: currentTime }));
-            return new Response(JSON.stringify({ error: 'Too Many Requests (Rate Limit Exceeded)' }), {
-                status: 429,
-                headers: corsHeaders
-            });
+            if (limitData.count > CONSTANTS.RATE_LIMIT_MAX_REQUESTS) {
+                console.warn(JSON.stringify({ event: 'RATE_LIMIT_EXCEEDED', ip: this.maskIP(clientIp), path, count: limitData.count, timestamp: currentTime }));
+                return new Response(JSON.stringify({ error: 'Too Many Requests (Rate Limit Exceeded)' }), {
+                    status: 429,
+                    headers: corsHeaders
+                });
+            }
         }
 
         // --- AUTH SPECIFIC RATE LIMITING ---
@@ -190,9 +195,10 @@ export default {
                 // REFRESH TOKEN ENDPOINT - Get new access token using refresh token
                 if (path === '/api/auth/refresh' && method === 'POST') {
                     try {
-                        const { refreshToken } = await request.json();
+                        const body = await request.json();
+                        const refreshToken = body && typeof body === 'object' && !Array.isArray(body) ? body.refreshToken : null;
 
-                        if (!refreshToken) {
+                        if (typeof refreshToken !== 'string' || !refreshToken) {
                             return new Response(JSON.stringify({ error: 'Refresh token required' }), {
                                 status: 400,
                                 headers: corsHeaders
@@ -291,8 +297,12 @@ export default {
                     if (!user) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: corsHeaders });
 
                     try {
-                        const { preferences } = await request.json();
+                        const body = await request.json();
+                        const preferences = body && typeof body === 'object' && !Array.isArray(body) ? body.preferences : null;
                         if (!preferences) return new Response(JSON.stringify({ error: 'Preferences required' }), { status: 400, headers: corsHeaders });
+                        if (typeof preferences !== 'string' && (typeof preferences !== 'object' || Array.isArray(preferences))) {
+                            return new Response(JSON.stringify({ error: 'Invalid preferences format' }), { status: 400, headers: corsHeaders });
+                        }
 
                         // Ensure it's a valid JSON string or object
                         const prefString = typeof preferences === 'string' ? preferences : JSON.stringify(preferences);
@@ -382,7 +392,11 @@ export default {
                             return new Response(JSON.stringify({ error: 'Invalid Content-Type' }), { status: 400, headers: corsHeaders });
                         }
 
-                        const e = await request.json();
+                        const parsedBody = await request.json();
+                        if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+                            return new Response(JSON.stringify({ error: 'Invalid request payload' }), { status: 400, headers: corsHeaders });
+                        }
+                        const e = parsedBody;
 
                         // SECURITY & DATA INTEGRITY: Input Validation
 
@@ -398,12 +412,7 @@ export default {
                         if (!e.date || typeof e.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(e.date)) {
                             return new Response(JSON.stringify({ error: 'Invalid date format (use YYYY-MM-DD)' }), { status: 400, headers: corsHeaders });
                         }
-                        const [yStr, mStr, dStr] = e.date.split('-');
-                        const y = parseInt(yStr, 10);
-                        const m = parseInt(mStr, 10) - 1;
-                        const d = parseInt(dStr, 10);
-                        const dateUtc = new Date(Date.UTC(y, m, d));
-                        if (isNaN(dateUtc.getTime()) || dateUtc.getUTCFullYear() !== y || dateUtc.getUTCMonth() !== m || dateUtc.getUTCDate() !== d) {
+                        if (!this.isValidCalendarDate(e.date)) {
                             return new Response(JSON.stringify({ error: 'Invalid date value' }), { status: 400, headers: corsHeaders });
                         }
 
@@ -441,7 +450,7 @@ export default {
                         // 7. Boolean Validation
                         const highlight = !!e.highlight;
                         const pinned = !!e.pinned;
-                        const hasImage = !!e.hasImage;
+                        let hasImage = !!e.hasImage;
 
                         // 8. Timestamp Validation
                         let timestamp = Date.now();
@@ -456,6 +465,7 @@ export default {
                         const exists = await env.DB.prepare('SELECT id, image_data FROM entries WHERE id = ? AND user_id = ?').bind(e.id, user.id).first();
                         let imageDataToSave = null;
 
+                        let imageExplicitlyCleared = false;
                         if (e.imageData !== undefined) {
                             if (e.imageData !== null) {
                                 if (typeof e.imageData !== 'string') {
@@ -465,9 +475,19 @@ export default {
                                     return new Response(JSON.stringify({ error: 'Invalid image format or size' }), { status: 400, headers: corsHeaders });
                                 }
                                 imageDataToSave = e.imageData;
+                            } else {
+                                imageExplicitlyCleared = true;
                             }
                         } else {
                             imageDataToSave = exists ? exists.image_data : null;
+                        }
+
+                        // DATA INTEGRITY: has_image must always reflect stored image_data.
+                        // A cleared image forces 0; a provided image forces 1; otherwise preserve/trust flag.
+                        if (imageExplicitlyCleared) {
+                            hasImage = false;
+                        } else if (imageDataToSave) {
+                            hasImage = true;
                         }
 
                         // SAVE TO DATABASE (with validated data)
@@ -522,19 +542,15 @@ export default {
             // If not, serve 404.html for SPA fallback (or just let it 404).
 
             try {
-                // Determine if we need to serve index.html for root
-                if (path === '/') {
-                    // Fetch /index.html explicitly from assets
-                    // Note: usually env.ASSETS.fetch(request) handles directory index automatically
-                }
-
                 let asset = await env.ASSETS.fetch(request);
+                let usedNotFoundPage = false;
 
                 if (asset.status === 404) {
-                    // Try to serve 404.html from assets if missing
+                    // Try to serve 404.html from assets if missing (preserve 404 status)
                     const notFound = await env.ASSETS.fetch(new URL('/404.html', request.url));
                     if (notFound.status === 200) {
                         asset = notFound;
+                        usedNotFoundPage = true;
                     }
                 }
 
@@ -558,32 +574,39 @@ export default {
                 }
 
                 return new Response(asset.body, {
-                    status: asset.status,
-                    statusText: asset.statusText,
+                    status: usedNotFoundPage ? 404 : asset.status,
+                    statusText: usedNotFoundPage ? 'Not Found' : asset.statusText,
                     headers: newHeaders
                 });
 
             } catch (e) {
-                // Fallback if Asset binding fails
-                return new Response('System Error: ' + e.message, { status: 500 });
+                // Fallback if Asset binding fails (don't leak internal details)
+                console.error(JSON.stringify({ event: 'ASSET_FETCH_ERROR', message: e && e.message ? e.message : 'unknown', timestamp: Date.now() }));
+                return new Response(JSON.stringify({ error: 'Service temporarily unavailable' }), {
+                    status: 500,
+                    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+                });
             }
 
         } catch (e) {
             if (e instanceof SyntaxError) {
                 return new Response(JSON.stringify({ error: 'Malformed JSON payload' }), { status: 400, headers: corsHeaders });
             }
-            return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: corsHeaders });
+            console.error(JSON.stringify({ event: 'UNHANDLED_WORKER_ERROR', message: e && e.message ? e.message : 'unknown', timestamp: Date.now() }));
+            return new Response(JSON.stringify({ error: 'Internal Server Error' }), { status: 500, headers: corsHeaders });
         }
     },
 
     // --- AUTH LOGIC (Same as before) ---
 
     async register(request, env, headers) {
-        const { email, username, password } = await request.json();
+        const body = await request.json();
+        const { email, username, password } = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
 
         // INPUT VALIDATION - SECURITY CRITICAL
-        if (!email || !password || !username) {
-            console.warn(JSON.stringify({ event: 'AUTH_REGISTER_FAILED', reason: 'Missing fields', timestamp: Date.now() }));
+        if (typeof email !== 'string' || typeof username !== 'string' || typeof password !== 'string' ||
+            !email || !password || !username) {
+            console.warn(JSON.stringify({ event: 'AUTH_REGISTER_FAILED', reason: 'Missing or invalid fields', timestamp: Date.now() }));
             return new Response(JSON.stringify({ error: 'Email, Username, and Password required' }), { status: 400, headers });
         }
 
@@ -623,19 +646,22 @@ export default {
             console.log(JSON.stringify({ event: 'AUTH_REGISTER_SUCCESS', userId: result.meta.last_row_id, email: this.maskEmail(email), username: this.maskUsername(username), timestamp: Date.now() }));
             return new Response(JSON.stringify({ success: true, userId: result.meta.last_row_id }), { headers });
         } catch (e) {
-            if (e.message.includes('UNIQUE')) {
-                console.warn(JSON.stringify({ event: 'AUTH_REGISTER_FAILED', email: this.maskEmail(email), reason: 'Email already exists', timestamp: Date.now() }));
-                return new Response(JSON.stringify({ error: 'Email already exists' }), { status: 400, headers });
+            const errorMessage = e && typeof e.message === 'string' ? e.message : '';
+            if (errorMessage.includes('UNIQUE')) {
+                const isUsernameConflict = errorMessage.toLowerCase().includes('username');
+                console.warn(JSON.stringify({ event: 'AUTH_REGISTER_FAILED', email: this.maskEmail(email), reason: isUsernameConflict ? 'Username already taken' : 'Email already exists', timestamp: Date.now() }));
+                return new Response(JSON.stringify({ error: isUsernameConflict ? 'Username already taken' : 'Email already exists' }), { status: 400, headers });
             }
             throw e;
         }
     },
 
     async login(request, env, headers) {
-        const { email, password } = await request.json(); // 'email' field can now contain email OR username
+        const body = await request.json(); // 'email' field can now contain email OR username
+        const { email, password } = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
 
         // INPUT VALIDATION
-        if (!email || !password) {
+        if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
             console.warn(JSON.stringify({ event: 'AUTH_LOGIN_FAILED', reason: 'Missing credentials', timestamp: Date.now() }));
             return new Response(JSON.stringify({ error: 'Invalid credentials' }), { status: 401, headers });
         }
@@ -710,6 +736,9 @@ export default {
 
     async syncData(request, env, user, headers) {
         const body = await request.json();
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return new Response(JSON.stringify({ error: 'Invalid request payload' }), { status: 400, headers });
+        }
         const entries = body.entries;
 
         // SECURITY: Validate input type
@@ -756,23 +785,26 @@ export default {
 
             for (const e of entries) {
                 // SECURITY: Basic validation to prevent DoS, NoSQL injection, or overflow on Sync
+                if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
                 if (!e.id || typeof e.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(e.id) || e.id.length > CONSTANTS.MAX_ENTRY_ID_LENGTH) {
                     continue; // Skip invalid ID to prevent batch crash
                 }
+                // Reject impossible calendar dates instead of silently writing them
+                if (!this.isValidCalendarDate(e.date)) continue;
 
-                let title = typeof e.title === 'string' ? e.title.trim().replace(/[\x00-\x1F\x7F]/g, '') : "Untitled";
+                let title = typeof e.title === 'string' ? this.sanitizeInput(e.title.trim()) : "Untitled";
                 if (title.length > CONSTANTS.MAX_TITLE_LENGTH) title = title.substring(0, CONSTANTS.MAX_TITLE_LENGTH);
                 if (!title) title = "Untitled";
 
-                const dateStr = (typeof e.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(e.date)) ? e.date : new Date().toISOString().slice(0, 10);
+                const dateStr = e.date;
                 const validTypes = ['saham', 'kripto', 'barang', 'peristiwa', 'lainnya'];
                 const type = validTypes.includes(e.type) ? e.type : 'lainnya';
 
                 let amount = parseFloat(e.amount);
-                if (isNaN(amount) || amount < CONSTANTS.MIN_AMOUNT_VALUE || amount > CONSTANTS.MAX_AMOUNT_VALUE) amount = 0;
+                if (!Number.isFinite(amount) || amount < CONSTANTS.MIN_AMOUNT_VALUE || amount > CONSTANTS.MAX_AMOUNT_VALUE) amount = 0;
                 amount = Math.round(amount * 10000) / 10000;
 
-                let reason = typeof e.reason === 'string' ? e.reason : '';
+                let reason = typeof e.reason === 'string' ? this.sanitizeInput(e.reason) : '';
                 if (reason.length > CONSTANTS.MAX_REASON_LENGTH) reason = reason.substring(0, CONSTANTS.MAX_REASON_LENGTH);
 
                 const highlight = !!e.highlight ? 1 : 0;
@@ -843,7 +875,7 @@ export default {
             imageData: null // Explicitly null to indicate need for fetch if hasImage=true
         }));
 
-        const latestSync = (results.length > 0) ? Math.max(...results.map(e => e.last_synced || 0)) : 0;
+        const latestSync = results.reduce((max, e) => Math.max(max, e.last_synced || 0), 0);
         const etag = `W/"${latestSync}-${results.length}"`;
         return new Response(JSON.stringify({ success: true, entries: normalized }), {
             headers: {
@@ -859,7 +891,8 @@ export default {
             await env.DB.prepare('DELETE FROM entries WHERE user_id = ?').bind(user.id).run();
             return new Response(JSON.stringify({ success: true, message: 'Cloud data wiped' }), { headers });
         } catch (e) {
-            return new Response(JSON.stringify({ error: e.message }), { status: 500, headers });
+            console.error(JSON.stringify({ event: 'RESET_DATA_FAILED', userId: user.id, message: e && e.message ? e.message : 'unknown', timestamp: Date.now() }));
+            return new Response(JSON.stringify({ error: 'Failed to reset data' }), { status: 500, headers });
         }
     },
 
@@ -943,6 +976,44 @@ export default {
         return str.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
     },
 
+    /**
+     * Strict calendar validation for YYYY-MM-DD strings.
+     * Rejects dates like 2026-02-31 or 2025-02-29.
+     */
+    isValidCalendarDate(dateStr) {
+        if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+        const [yStr, mStr, dStr] = dateStr.split('-');
+        const y = parseInt(yStr, 10);
+        const m = parseInt(mStr, 10) - 1;
+        const d = parseInt(dStr, 10);
+        const dateUtc = new Date(Date.UTC(y, m, d));
+        return !isNaN(dateUtc.getTime()) &&
+            dateUtc.getUTCFullYear() === y &&
+            dateUtc.getUTCMonth() === m &&
+            dateUtc.getUTCDate() === d;
+    },
+
+    /**
+     * UTF-8 safe base64url helpers for JWT (handles non-ASCII payload fields).
+     */
+    base64UrlEncode(str) {
+        const bytes = new TextEncoder().encode(str);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+        return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    },
+
+    base64UrlDecode(str) {
+        if (typeof str !== 'string') throw new Error('Invalid base64url input');
+        let base64 = str.replace(/-/g, '+').replace(/_/g, '/');
+        const padLength = (4 - (base64.length % 4)) % 4;
+        base64 += '='.repeat(padLength);
+        const binary = atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        return new TextDecoder().decode(bytes);
+    },
+
 
     /**
      * SECURE PASSWORD HASHING - PBKDF2-SHA256
@@ -999,12 +1070,19 @@ export default {
      * Legacy hashes will be auto-upgraded on next successful login
      */
     async verifyPassword(password, storedHash) {
+        if (typeof password !== 'string' || typeof storedHash !== 'string' || !storedHash) return false;
+
         // Check if it's a PBKDF2 hash (new format)
         if (storedHash.startsWith('pbkdf2$')) {
             const parts = storedHash.split('$');
             if (parts.length !== 4) return false;
 
             const [, iterations, salt, hash] = parts;
+            const iterationCount = parseInt(iterations, 10);
+            if (!Number.isFinite(iterationCount) || iterationCount < 1 || iterationCount > 2000000 ||
+                !/^[0-9a-f]{32}$/i.test(salt) || !/^[0-9a-f]{64}$/i.test(hash)) {
+                return false;
+            }
 
             // Helper: derive PBKDF2 hash with given salt bytes
             const deriveHash = async (saltBytes) => {
@@ -1023,7 +1101,7 @@ export default {
                     {
                         name: 'PBKDF2',
                         salt: saltBytes,
-                        iterations: parseInt(iterations),
+                        iterations: iterationCount,
                         hash: 'SHA-256'
                     },
                     keyMaterial,
@@ -1065,7 +1143,7 @@ export default {
      */
     isValidBase64Image(str) {
         if (typeof str !== 'string') return false;
-        
+
         // Fast prefix checks
         const prefixes = [
             'data:image/jpeg;base64,',
@@ -1079,13 +1157,26 @@ export default {
         // Size check
         if (str.length > CONSTANTS.MAX_IMAGE_SIZE_BYTES) return false;
 
-        // Validate structure of a small subset (start and end) to prevent ReDoS on massive inputs
         const base64Part = str.slice(matchingPrefix.length);
-        if (base64Part.length === 0) return false;
+        if (base64Part.length < 4 || base64Part.length % 4 !== 0) return false;
 
-        // Validate first 100 characters and last 4 characters using a simple regex
-        const checkPart = base64Part.slice(0, 100) + base64Part.slice(-4);
-        return /^[A-Za-z0-9+/=]+$/.test(checkPart);
+        // Validate EVERY character with a linear scan (O(n), no regex backtracking).
+        // Padding ('=') is only valid as the final 1-2 characters.
+        let padding = 0;
+        for (let i = 0; i < base64Part.length; i++) {
+            const code = base64Part.charCodeAt(i);
+            const isAlphaNum = (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+            const isSymbol = code === 43 || code === 47; // + or /
+            if (isAlphaNum || isSymbol) {
+                if (padding > 0) return false;
+            } else if (code === 61) { // =
+                padding++;
+                if (padding > 2) return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
     },
 
     /**
@@ -1113,7 +1204,7 @@ export default {
      * Refresh tokens: 90 days (7776000 seconds)
      */
     async signToken(payload, secret, tokenType = 'access') {
-        const header = btoa(JSON.stringify({ alg: "HS256", typ: "JWT" })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        const header = this.base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
 
         // SECURITY FIX: Reduced expiration times
         const expirationTimes = {
@@ -1124,11 +1215,11 @@ export default {
         const expiresIn = expirationTimes[tokenType] || expirationTimes.access;
         const exp = Math.floor(Date.now() / 1000) + expiresIn;
 
-        const body = btoa(JSON.stringify({
+        const body = this.base64UrlEncode(JSON.stringify({
             ...payload,
             exp,
             type: tokenType // Include token type in payload
-        })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/,'');
+        }));
 
         const unsigned = `${header}.${body}`;
         const signature = await this.hmacSha256(unsigned, secret);
@@ -1143,18 +1234,12 @@ export default {
         const [header, body, signature] = parts;
         if (!header || !body || !signature) throw new Error('Invalid token');
 
-        // Helper to decode base64url safely by restoring padding
-        const base64UrlDecode = (str) => {
-            let base64 = str.replace(/-/g, '+').replace(/_/g, '/');
-            const padLength = (4 - (base64.length % 4)) % 4;
-            base64 += '='.repeat(padLength);
-            return atob(base64);
-        };
-
         // SECURITY: Validate algorithm header to prevent algorithm confusion attacks
         try {
-            const headerObj = JSON.parse(base64UrlDecode(header));
-            if (headerObj.alg !== 'HS256') throw new Error('Invalid algorithm');
+            const headerObj = JSON.parse(this.base64UrlDecode(header));
+            if (!headerObj || typeof headerObj !== 'object' || Array.isArray(headerObj) || headerObj.alg !== 'HS256') {
+                throw new Error('Invalid algorithm');
+            }
         } catch {
             throw new Error('Invalid token header');
         }
@@ -1163,11 +1248,12 @@ export default {
         if (!this.constantTimeCompare(signature, validSignature)) throw new Error('Invalid signature');
         let payload;
         try {
-            payload = JSON.parse(base64UrlDecode(body));
+            payload = JSON.parse(this.base64UrlDecode(body));
         } catch {
             throw new Error('Malformed token payload');
         }
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid payload');
+        if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) throw new Error('Invalid token expiration');
         if (Date.now() / 1000 > payload.exp) throw new Error('Token expired');
         return payload;
     },

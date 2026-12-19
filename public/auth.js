@@ -15,23 +15,36 @@ const API_CONFIG = {
     TIMEOUT: 30000 // 30 seconds timeout for all requests
 };
 
-async function fetchWithTimeout(url, options = {}, timeout = API_CONFIG.TIMEOUT) {
+async function fetchWithTimeout(url, options = {}, timeout = API_CONFIG.TIMEOUT, trackConnection = true) {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, timeout);
+
     try {
-        const res = await Promise.race([
-            fetch(url, options),
-            new Promise((_, reject) =>
-                setTimeout(() => reject(new Error('Network timeout (30s exceeded)')), timeout)
-            )
-        ]);
-        if ((res.ok || res.status === 304) && typeof ConnectionMonitor !== 'undefined' && typeof ConnectionMonitor.recordSuccess === 'function') {
+        const res = await fetch(url, {
+            ...options,
+            signal: controller.signal
+        });
+        if (trackConnection && (res.ok || res.status === 304) &&
+            typeof ConnectionMonitor !== 'undefined' && typeof ConnectionMonitor.recordSuccess === 'function') {
             ConnectionMonitor.recordSuccess();
         }
         return res;
     } catch (err) {
-        if (typeof ConnectionMonitor !== 'undefined' && typeof ConnectionMonitor.recordFailure === 'function') {
-            ConnectionMonitor.recordFailure(err);
+        let failure = err;
+        if (timedOut) {
+            failure = new Error(`Network timeout (${Math.round(timeout / 1000)}s exceeded)`);
+            failure.name = 'AbortError';
         }
-        throw err;
+        if (trackConnection && typeof ConnectionMonitor !== 'undefined' && typeof ConnectionMonitor.recordFailure === 'function') {
+            ConnectionMonitor.recordFailure(failure);
+        }
+        throw failure;
+    } finally {
+        clearTimeout(timeoutId);
     }
 }
 
@@ -91,8 +104,8 @@ class Auth {
 
             const payload = JSON.parse(jsonPayload);
 
-            // Check if expired (exp is in seconds)
-            if (!payload.exp) return false; // No expiry set?
+            // Check if expired (exp is in seconds). Fail closed when exp is missing/invalid.
+            if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) return true;
             
             // Add a 60-second buffer to account for clock skew and network latency
             const bufferMs = 60 * 1000;
@@ -114,8 +127,13 @@ class Auth {
                 body: JSON.stringify(body)
             });
 
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || 'Registrasi gagal');
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                const message = typeof data.error === 'string' && data.error
+                    ? data.error
+                    : (response.status === 429 ? 'Terlalu banyak percobaan. Coba lagi sebentar lagi.' : 'Registrasi gagal');
+                throw new Error(message);
+            }
             return data;
         } catch (e) {
             console.error('Register Error:', e);
@@ -131,8 +149,16 @@ class Auth {
                 body: JSON.stringify({ email, password })
             });
 
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || 'Login gagal');
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                const message = typeof data.error === 'string' && data.error
+                    ? data.error
+                    : (response.status === 429 ? 'Terlalu banyak percobaan. Coba lagi sebentar lagi.' : 'Login gagal');
+                throw new Error(message);
+            }
+            if (!data.token) {
+                throw new Error('Login gagal');
+            }
 
             // Save Session
             localStorage.setItem('auth_token', data.token);
@@ -152,6 +178,18 @@ class Auth {
         localStorage.removeItem('auth_refresh_token');
         localStorage.removeItem('auth_user');
         // Redirect handled by caller or window location reload
+    }
+
+    /**
+     * Invalidate local session, redirect to login, and return a tagged error.
+     * Callers must NOT continue with destructive cache/sync operations after this.
+     */
+    static _expireSession() {
+        this.logout();
+        window.location.replace('login.html');
+        const err = new Error('Session expired');
+        err.isAuthError = true;
+        return err;
     }
 
     static async logoutAll() {
@@ -185,6 +223,7 @@ class Auth {
     // --- REFRESH TOKEN LOGIC ---
 
     static _refreshPromise = null; // Mutex: prevent concurrent refresh calls
+    static _prefUpdateQueue = null; // Serialize preference updates (no lost merges)
 
     static getRefreshToken() {
         return localStorage.getItem('auth_refresh_token');
@@ -259,11 +298,9 @@ class Auth {
                     return;
                 } catch (e) {
                     if (e.isAuthError) {
-                        this.logout();
-                        window.location.replace('login.html');
-                        throw new Error('Session expired');
+                        throw this._expireSession();
                     }
-                    return;
+                    throw e;
                 }
             }
             return; // Let downstream handle missing token (401)
@@ -279,9 +316,7 @@ class Auth {
                     // Only logout and redirect if it's a definitive authentication error.
                     // If it's a network error/timeout, do NOT log out (so offline mode remains functional).
                     if (e.isAuthError) {
-                        this.logout();
-                        window.location.replace('login.html');
-                        throw new Error('Session expired');
+                        throw this._expireSession();
                     } else {
                         console.warn('Silent refresh network failure (keeping session):', e);
                         throw e;
@@ -289,9 +324,7 @@ class Auth {
                 }
             } else {
                 // No refresh token available, session is fully expired
-                this.logout();
-                window.location.replace('login.html');
-                throw new Error('Session expired');
+                throw this._expireSession();
             }
         }
     }
@@ -318,9 +351,7 @@ class Auth {
             }
 
             if (res.status === 401) {
-                this.logout();
-                window.location.replace('login.html');
-                return [];
+                throw this._expireSession();
             }
             if (!res.ok) throw new Error('Failed to fetch entries');
             const json = await res.json();
@@ -341,9 +372,10 @@ class Auth {
         const safeId = String(id).replace(/[^a-zA-Z0-9_-]/g, '');
         if (!safeId) return null;
         try {
+            // Lazy image loading is non-critical: don't raise the global connection banner for it.
             const res = await fetchWithTimeout(`${API_CONFIG.BASE_URL}/api/entries/${safeId}/image`, {
                 headers: this.getHeaders()
-            });
+            }, API_CONFIG.TIMEOUT, false);
             if (!res.ok) return null;
             const json = await res.json();
             return json.success ? json.imageData : null;
@@ -363,13 +395,11 @@ class Auth {
             });
 
             if (res.status === 401) {
-                this.logout();
-                window.location.replace('login.html');
-                throw new Error('Unauthorized');
+                throw this._expireSession();
             }
 
             if (!res.ok) {
-                const err = await res.json();
+                const err = await res.json().catch(() => ({}));
                 throw new Error(err.error || 'Failed to save');
             }
             return await res.json();
@@ -392,9 +422,7 @@ class Auth {
             });
 
             if (res.status === 401) {
-                this.logout();
-                window.location.replace('login.html');
-                throw new Error('Unauthorized');
+                throw this._expireSession();
             }
 
             if (!res.ok) throw new Error('Failed to delete');
@@ -405,8 +433,15 @@ class Auth {
         }
     }
 
-    // Helper for updatePreferences (added previously, needs ensureToken)
-    static async updatePreferences(preferences) {
+    // Serialize preference updates to avoid lost merges from concurrent toggles.
+    static updatePreferences(preferences) {
+        if (!this._prefUpdateQueue) this._prefUpdateQueue = Promise.resolve();
+        const task = this._prefUpdateQueue.then(() => this._doUpdatePreferences(preferences));
+        this._prefUpdateQueue = task.catch(() => { /* keep queue alive */ });
+        return task;
+    }
+
+    static async _doUpdatePreferences(preferences) {
         await this.ensureToken();
         if (!this.isAuthenticated()) return;
         try {
@@ -419,8 +454,11 @@ class Auth {
                 method: 'PUT',
                 headers: this.getHeaders(),
                 body: JSON.stringify({ preferences: mergedPrefs })
-            });
+            }, API_CONFIG.TIMEOUT, false);
 
+            if (res.status === 401) {
+                throw this._expireSession();
+            }
             if (!res.ok) throw new Error('Failed to update preferences');
             const json = await res.json();
 
@@ -446,10 +484,11 @@ class Auth {
         await this.ensureToken();
         if (!this.isAuthenticated()) return null;
         try {
+            // Background preference sync is non-fatal; core sync handles connection banners.
             const res = await fetchWithTimeout(`${API_CONFIG.BASE_URL}/api/user/preferences`, {
                 method: 'GET',
                 headers: this.getHeaders()
-            });
+            }, API_CONFIG.TIMEOUT, false);
 
             if (!res.ok) throw new Error('Failed to fetch preferences');
             const json = await res.json();
@@ -481,9 +520,7 @@ class Auth {
             });
 
             if (res.status === 401) {
-                this.logout();
-                window.location.replace('login.html');
-                return [];
+                throw this._expireSession();
             }
 
             if (!res.ok) throw new Error('Sync failed');
@@ -505,9 +542,7 @@ class Auth {
             });
 
             if (res.status === 401) {
-                this.logout();
-                window.location.replace('login.html');
-                return;
+                throw this._expireSession();
             }
 
             if (!res.ok) throw new Error('Gagal menghapus data cloud');

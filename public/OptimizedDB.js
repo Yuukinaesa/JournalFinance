@@ -201,7 +201,8 @@ class OptimizedJournalDB {
             transaction.objectStore(this.imageStore).delete(id);
 
             transaction.oncomplete = () => resolve();
-            transaction.onerror = (e) => reject(e);
+            transaction.onerror = () => reject(transaction.error);
+            transaction.onabort = () => reject(transaction.error || new Error('Transaction aborted'));
         });
     }
 
@@ -276,6 +277,10 @@ class OptimizedJournalDB {
                 console.error('Clear DB Error:', transaction.error);
                 reject(transaction.error);
             };
+            transaction.onabort = () => {
+                console.error('Clear DB Aborted:', transaction.error);
+                reject(transaction.error || new Error('Transaction aborted'));
+            };
         });
     }
 
@@ -343,7 +348,8 @@ class OptimizedJournalDB {
             const store = transaction.objectStore('restore_cache');
             store.put({ id: 'latest_backup', data: data, timestamp: Date.now() });
             transaction.oncomplete = () => resolve();
-            transaction.onerror = (e) => reject(e);
+            transaction.onerror = () => reject(transaction.error);
+            transaction.onabort = () => reject(transaction.error || new Error('Transaction aborted'));
         });
     }
 
@@ -360,10 +366,12 @@ class OptimizedJournalDB {
 
     async deleteRestorePoint() {
         if (!this.db) await this.open();
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
             const transaction = this.db.transaction(['restore_cache'], 'readwrite');
             transaction.objectStore('restore_cache').clear();
             transaction.oncomplete = () => resolve();
+            transaction.onerror = () => reject(transaction.error);
+            transaction.onabort = () => reject(transaction.error || new Error('Transaction aborted'));
         });
     }
 
@@ -383,6 +391,7 @@ class OptimizedJournalDB {
             const total = items.length;
             const updateInterval = Math.max(1, Math.ceil(total / 50));
 
+            let requestError = null;
             items.forEach(item => {
                 const req = store.put(item);
                 req.onsuccess = () => {
@@ -392,9 +401,10 @@ class OptimizedJournalDB {
                     }
                 };
                 req.onerror = (e) => {
-                    // Log but continue? Or fail? Fail for data integrity.
-                    console.error('Bulk Put Error', e);
-                }
+                    // Record the first failure; transaction will abort on error.
+                    if (!requestError) requestError = req.error || (e && e.target && e.target.error) || new Error('Bulk Put Error');
+                    console.error('Bulk Put Error', requestError);
+                };
             });
 
             transaction.oncomplete = () => {
@@ -402,7 +412,8 @@ class OptimizedJournalDB {
                 resolve();
             };
 
-            transaction.onerror = (e) => reject(e.target.error);
+            transaction.onerror = () => reject(requestError || transaction.error || new Error('Bulk Put transaction failed'));
+            transaction.onabort = () => reject(requestError || transaction.error || new Error('Bulk Put transaction aborted'));
         });
     }
 

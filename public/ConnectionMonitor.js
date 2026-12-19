@@ -19,6 +19,14 @@ const ConnectionMonitor = {
     checkInterval: null,
     lastSuccessfulPing: Date.now(),
     pendingOperations: [],
+    healthCheckTimeout: 10000,
+    _retryToken: 0,
+    _isRetrying: false,
+    _recoveryToken: 0,
+    _recoveryTimerId: null,
+    _manualRetryTimerId: null,
+    _hideBannerTimerId: null,
+    _lastFailureType: 'error',
 
     // API endpoint for health check - derive from auth.js or fallback
     get API_URL() {
@@ -95,12 +103,14 @@ const ConnectionMonitor = {
         window.addEventListener('online', () => {
             this.isOnline = true;
             console.log('🟢 Browser: Online');
+            this.cancelAutoRetry();
             this.checkAPIConnection();
         });
 
         window.addEventListener('offline', () => {
             this.isOnline = false;
             this.isConnectedToAPI = false;
+            this.cancelAutoRetry();
             console.log('🔴 Browser: Offline');
             this.showBanner('offline');
         });
@@ -120,6 +130,7 @@ const ConnectionMonitor = {
         this.isConnectedToAPI = true;
         this.retryCount = 0;
         this.lastSuccessfulPing = Date.now();
+        this.cancelAutoRetry();
         this.hideBanner();
         this.processPendingOperations();
     },
@@ -127,12 +138,60 @@ const ConnectionMonitor = {
     recordFailure(error) {
         this.isConnectedToAPI = false;
         if (!this.isOnline) {
+            this._lastFailureType = 'offline';
             this.showBanner('offline');
-        } else if (error && error.name === 'AbortError') {
-            this.showBanner('slow');
-        } else {
-            this.showBanner('error');
+            return;
         }
+
+        const message = error && typeof error.message === 'string' ? error.message : '';
+        const isSlow = !!error && (
+            error.name === 'AbortError' ||
+            error.name === 'TimeoutError' ||
+            /timeout/i.test(message)
+        );
+
+        this._lastFailureType = isSlow ? 'slow' : 'error';
+        this.showBanner(this._lastFailureType);
+        this.scheduleSilentRecovery();
+    },
+
+    cancelAutoRetry() {
+        this._retryToken++;
+        this._isRetrying = false;
+        this._recoveryToken++;
+        if (this._recoveryTimerId) {
+            clearTimeout(this._recoveryTimerId);
+            this._recoveryTimerId = null;
+        }
+        if (this._manualRetryTimerId) {
+            clearTimeout(this._manualRetryTimerId);
+            this._manualRetryTimerId = null;
+        }
+    },
+
+    // Quietly probe the API with exponential backoff so the banner self-heals
+    // when connectivity returns, without hijacking the UI with a retry state.
+    scheduleSilentRecovery() {
+        this._recoveryToken++;
+        if (this._recoveryTimerId) {
+            clearTimeout(this._recoveryTimerId);
+            this._recoveryTimerId = null;
+        }
+
+        const token = this._recoveryToken;
+        const probe = async (attempt) => {
+            if (token !== this._recoveryToken || !this.isOnline) return;
+
+            const connected = await this.checkAPIConnection(true);
+            if (connected || token !== this._recoveryToken) return;
+
+            if (attempt < this.maxRetries) {
+                const delay = Math.min(30000, this.baseDelay * Math.pow(2, attempt));
+                this._recoveryTimerId = setTimeout(() => probe(attempt + 1), delay);
+            }
+        };
+
+        this._recoveryTimerId = setTimeout(() => probe(1), this.baseDelay * 2);
     },
 
     startMonitoring() {
@@ -150,39 +209,35 @@ const ConnectionMonitor = {
             return false;
         }
 
-        try {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 5000);
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), this.healthCheckTimeout);
 
+        try {
             const response = await fetch(`${this.API_URL}/api/health`, {
                 method: 'GET',
                 signal: controller.signal,
                 credentials: 'omit'
             });
 
-            clearTimeout(timeoutId);
-
             if (response.ok) {
-                this.isConnectedToAPI = true;
-                this.retryCount = 0;
-                this.lastSuccessfulPing = Date.now();
-                this.hideBanner();
-                this.processPendingOperations();
+                this.recordSuccess();
                 return true;
-            } else {
-                throw new Error(`API responded with ${response.status}`);
             }
+            throw new Error(`API responded with ${response.status}`);
         } catch (error) {
             console.warn('⚠️ API connection check failed:', error.message);
             this.isConnectedToAPI = false;
 
-            if (error.name === 'AbortError') {
-                if (!silent) this.showBanner('slow');
-            } else {
-                if (!silent) this.showBanner('error');
+            if (!silent) {
+                const isSlow = error.name === 'AbortError' || /timeout/i.test(error.message || '');
+                this._lastFailureType = isSlow ? 'slow' : 'error';
+                this.showBanner(this._lastFailureType);
+                this.scheduleSilentRecovery();
             }
 
             return false;
+        } finally {
+            clearTimeout(timeoutId);
         }
     },
 
@@ -196,8 +251,18 @@ const ConnectionMonitor = {
         const retryBtn = banner.querySelector('.connection-retry-btn');
         const progressBar = banner.querySelector('.connection-progress-bar');
 
-        // Reset classes
+        if (this._hideBannerTimerId) {
+            clearTimeout(this._hideBannerTimerId);
+            this._hideBannerTimerId = null;
+        }
+
+        if (type === 'offline' || type === 'slow' || type === 'error') {
+            this._lastFailureType = type;
+        }
+
+        // Reset classes and progress
         banner.className = 'connection-banner show';
+        progressBar.style.width = '0%';
 
         switch (type) {
             case 'offline':
@@ -229,7 +294,6 @@ const ConnectionMonitor = {
                 title.innerHTML = '⏳ Koneksi Lambat Terdeteksi';
                 subtitle.textContent = 'Jaringan tidak stabil. Sedang mencoba menghubungkan ulang...';
                 retryBtn.style.display = 'flex';
-                this.startAutoRetry();
                 break;
 
             case 'error':
@@ -274,43 +338,76 @@ const ConnectionMonitor = {
         const banner = document.getElementById('connectionStatusBanner');
         if (!banner) return;
 
+        if (this._hideBannerTimerId) {
+            clearTimeout(this._hideBannerTimerId);
+            this._hideBannerTimerId = null;
+        }
+
         banner.classList.remove('show');
         banner.style.animation = 'slideUpBanner 0.4s ease forwards';
 
-        setTimeout(() => {
+        this._hideBannerTimerId = setTimeout(() => {
             banner.className = 'connection-banner';
+            banner.style.animation = '';
+            this._hideBannerTimerId = null;
         }, 400);
     },
 
     async startAutoRetry() {
-        if (this.retryCount >= this.maxRetries) {
-            console.log('⚠️ Max retries reached');
-            this.showBanner('error');
+        if (this._isRetrying) return;
+        if (!this.isOnline) {
+            this.showBanner('offline');
             return;
         }
 
-        this.retryCount++;
-        this.showBanner('reconnecting');
+        // Visual retry takes over from any quiet recovery probe.
+        this._recoveryToken++;
+        if (this._recoveryTimerId) {
+            clearTimeout(this._recoveryTimerId);
+            this._recoveryTimerId = null;
+        }
 
-        // Exponential backoff
-        const delay = this.baseDelay * Math.pow(2, this.retryCount - 1);
-        console.log(`🔄 Retry ${this.retryCount}/${this.maxRetries} in ${delay}ms`);
+        if (this.retryCount >= this.maxRetries) {
+            this.retryCount = 0;
+        }
 
-        await this.sleep(delay);
+        this._isRetrying = true;
+        const token = ++this._retryToken;
 
-        if (await this.checkAPIConnection(true)) {
-            this.showReconnectedToast();
-        } else if (this.retryCount < this.maxRetries) {
-            this.startAutoRetry();
+        try {
+            while (this.retryCount < this.maxRetries) {
+                this.retryCount++;
+                this.showBanner('reconnecting');
+
+                const delay = this.baseDelay * Math.pow(2, this.retryCount - 1);
+                console.log(`🔄 Retry ${this.retryCount}/${this.maxRetries} in ${delay}ms`);
+
+                await this.sleep(delay);
+                if (token !== this._retryToken) return;
+
+                if (await this.checkAPIConnection(true)) {
+                    this.showReconnectedToast();
+                    return;
+                }
+                if (token !== this._retryToken) return;
+            }
+
+            this.showBanner(this._lastFailureType === 'slow' ? 'slow' : 'error');
+        } finally {
+            if (token === this._retryToken) {
+                this._isRetrying = false;
+            }
         }
     },
 
     manualRetry() {
+        this.cancelAutoRetry();
         this.retryCount = 0;
         this.showBanner('reconnecting');
 
-        setTimeout(async () => {
-            if (await this.checkAPIConnection()) {
+        this._manualRetryTimerId = setTimeout(async () => {
+            this._manualRetryTimerId = null;
+            if (await this.checkAPIConnection(true)) {
                 this.showReconnectedToast();
             } else {
                 this.startAutoRetry();
@@ -357,8 +454,7 @@ const ConnectionMonitor = {
         } catch (error) {
             // Check if it's a network error
             if (this.isNetworkError(error)) {
-                this.isConnectedToAPI = false;
-                this.showBanner('error');
+                this.recordFailure(error);
                 throw new ConnectionError('NETWORK_ERROR', 'Koneksi terputus saat operasi berlangsung. Data mungkin tidak tersimpan.');
             }
             throw error;
@@ -366,12 +462,17 @@ const ConnectionMonitor = {
     },
 
     isNetworkError(error) {
+        if (!error || typeof error !== 'object') return false;
+        const name = typeof error.name === 'string' ? error.name : '';
+        const message = typeof error.message === 'string' ? error.message : '';
         return (
-            error.name === 'TypeError' && error.message.includes('fetch') ||
-            error.name === 'AbortError' ||
-            error.message.includes('network') ||
-            error.message.includes('Network') ||
-            error.message.includes('Failed to fetch')
+            (name === 'TypeError' && message.includes('fetch')) ||
+            name === 'AbortError' ||
+            name === 'TimeoutError' ||
+            /timeout/i.test(message) ||
+            message.includes('network') ||
+            message.includes('Network') ||
+            message.includes('Failed to fetch')
         );
     },
 

@@ -88,20 +88,19 @@ window.app = {
             this.showProgress(10, 'Memuat Data', 'Menghubungkan ke server...');
 
             try {
-                // Check connection first via ConnectionMonitor
-                if (typeof ConnectionMonitor !== 'undefined') {
-                    const isConnected = await ConnectionMonitor.checkAPIConnection(true);
-                    if (!isConnected) {
-                        console.warn('⚠️ No API connection, showing banner...');
-                        ConnectionMonitor.showBanner('offline');
-                    }
-                }
-
+                // ConnectionMonitor already probes /api/health on startup; fetchEntries()
+                // below is the authoritative check and reports its own connection status.
                 // Try Cloud First (Authority)
                 this.data = await Auth.fetchEntries();
-                // Update Local Cache immediately
-                await this.db.clearAll();
-                await this.db.bulkPut('entries', this.data);
+                this.lastSyncETag = this.data.etag || null;
+                // Update Local Cache immediately (non-fatal: a cache write failure
+                // must not be reported as a server connection error)
+                try {
+                    await this.db.clearAll();
+                    await this.db.bulkPut('entries', this.data);
+                } catch (cacheErr) {
+                    console.warn('⚠️ Local cache update failed:', cacheErr);
+                }
                 console.log('✅ Cloud Data Loaded & Cached');
 
                 // Hide connection banner if shown
@@ -109,14 +108,23 @@ window.app = {
                     ConnectionMonitor.hideBanner();
                 }
             } catch (e) {
+                // Invalid/expired session: Auth already redirected to login.
+                // Never fall back to local data or show a connection banner here.
+                if (e && e.isAuthError) {
+                    this.data = [];
+                    return;
+                }
+
                 console.warn('⚠️ Cloud fetch failed, showing connection status...', e);
 
-                // Show appropriate connection banner
+                // Show appropriate connection banner and keep trying to recover quietly
                 if (typeof ConnectionMonitor !== 'undefined') {
                     if (!navigator.onLine) {
+                        ConnectionMonitor.isOnline = false;
+                        ConnectionMonitor.isConnectedToAPI = false;
                         ConnectionMonitor.showBanner('offline');
                     } else {
-                        ConnectionMonitor.showBanner('error');
+                        ConnectionMonitor.recordFailure(e);
                     }
                 }
 
@@ -271,7 +279,11 @@ window.app = {
 
     handleSuccess(operation, data) {
         this.showProgress(100, 'Selesai!', 'Operasi berhasil.');
-        setTimeout(() => this.hideProgress(), 1000);
+        if (this._progressHideTimer) clearTimeout(this._progressHideTimer);
+        this._progressHideTimer = setTimeout(() => {
+            this._progressHideTimer = null;
+            this.hideProgress();
+        }, 1000);
 
         if (operation === 'backup' && data) {
             // Download Blob
@@ -314,7 +326,12 @@ window.app = {
         const modal = document.getElementById('progressModal');
         const fill = document.getElementById('progressBarFill');
         const txt = document.getElementById('progressPercent');
+        if (!modal || !fill || !txt) return;
 
+        if (this._progressHideTimer) {
+            clearTimeout(this._progressHideTimer);
+            this._progressHideTimer = null;
+        }
         modal.classList.add('open');
         if (title) document.getElementById('progressTitle').innerText = title;
         if (msg) document.getElementById('progressMessage').innerText = msg;
@@ -324,7 +341,8 @@ window.app = {
     },
 
     hideProgress() {
-        document.getElementById('progressModal').classList.remove('open');
+        const modal = document.getElementById('progressModal');
+        if (modal) modal.classList.remove('open');
     },
 
     // --- Backup & Utils ---
@@ -458,6 +476,11 @@ window.app = {
                 localStorage.removeItem('APP_STATUS');
             }
         };
+        reader.onerror = () => {
+            this.hideProgress();
+            this.showAlert('File Error', 'Gagal membaca file backup.');
+            localStorage.removeItem('APP_STATUS');
+        };
         reader.readAsText(file);
 
         input.value = '';
@@ -488,6 +511,7 @@ window.app = {
     },
 
     async processRestoreMain(json) {
+        let restorePointSaved = false;
         try {
             let entriesToRestore = [];
 
@@ -545,6 +569,15 @@ window.app = {
 
             // -----------------------------------------------------
 
+            // Persist restore point BEFORE wiping the cloud so a failed/partial
+            // restore can be safely resumed after reload (no silent data loss).
+            try {
+                await this.db.saveRestorePoint(json);
+                restorePointSaved = true;
+            } catch (rpErr) {
+                console.warn('Could not persist restore point:', rpErr);
+            }
+
             // Restore Process (Upload to Cloud)
             const total = entriesToRestore.length;
             this.showProgress(0, 'Membersihkan Cloud...', `Menghapus data lama...`);
@@ -594,13 +627,25 @@ window.app = {
                 }
             }
 
+            if (restorePointSaved) {
+                try {
+                    await this.db.deleteRestorePoint();
+                } catch (rpErr) {
+                    console.warn('Could not clear restore point:', rpErr);
+                }
+            }
             this.handleSuccess('restore');
 
         } catch (e) {
             console.error(e);
             this.hideProgress();
-            this.showAlert('Restore Failed', 'Gagal Restore: ' + e.message);
-            localStorage.removeItem('APP_STATUS');
+            if (restorePointSaved) {
+                // Keep APP_STATUS + restore point so resumeRestore() can recover.
+                this.showAlert('Restore Failed', 'Gagal Restore: ' + e.message + '\n\nData dapat dilanjutkan saat halaman dimuat ulang.');
+            } else {
+                localStorage.removeItem('APP_STATUS');
+                this.showAlert('Restore Failed', 'Gagal Restore: ' + e.message);
+            }
         }
     },
 
@@ -616,6 +661,7 @@ window.app = {
                 if (Array.isArray(parsed) && parsed.length > 0) {
                     this.showProgress(0, 'Migrasi Data Lama', 'Mengupload ke Cloud...');
                     let successCount = 0;
+                    const failedIndexes = new Set();
 
                     for (let i = 0; i < parsed.length; i++) {
                         const entry = parsed[i];
@@ -639,16 +685,29 @@ window.app = {
                             successCount++;
                             this.updateProgressUI((i / parsed.length) * 100, 'restore', `Migrasi ${i + 1}/${parsed.length}`);
                         } catch (err) {
+                            failedIndexes.add(i);
                             console.error('Migration failed for item ID:', entry.id, err.message);
                         }
                     }
 
-                    // Clear old storage after successful migration
-                    if (successCount > 0) {
+                    if (successCount === parsed.length) {
+                        // All migrated: safe to clear legacy storage
                         localStorage.removeItem(this.STORAGE_KEY);
+                    } else if (failedIndexes.size > 0) {
+                        // Partial migration: keep ONLY failed items so nothing is lost
+                        const remaining = parsed.filter((_item, idx) => failedIndexes.has(idx));
+                        localStorage.setItem(this.STORAGE_KEY, JSON.stringify(remaining));
+                    }
+
+                    if (successCount > 0) {
                         this.data = await Auth.fetchEntries();
+                        this.lastSyncETag = this.data.etag || null;
                         this.renderList();
-                        this.showToast(`✅ Berhasil migrasi ${successCount} catatan ke Cloud!`);
+                        if (successCount === parsed.length) {
+                            this.showToast(`✅ Berhasil migrasi ${successCount} catatan ke Cloud!`);
+                        } else {
+                            this.showToast(`⚠️ ${successCount}/${parsed.length} catatan termigrasi. Sisanya akan dicoba lagi nanti.`);
+                        }
                     }
                 }
             } catch (e) {
@@ -735,7 +794,11 @@ window.app = {
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') {
                 if (Auth.isAuthenticated()) {
-                    setTimeout(() => this.performSync(), 300);
+                    setTimeout(() => {
+                        if (document.visibilityState === 'visible' && Auth.isAuthenticated()) {
+                            this.performSync();
+                        }
+                    }, 300);
                 }
                 startTimer();
             } else {
@@ -888,11 +951,11 @@ window.app = {
 
         } catch (e) {
             console.error('Sync error:', e);
-            if (e.message.includes('401') || e.message.includes('Unauthorized')) {
-                // Token expired/invalid, let Auth handle it or just stop
+            if (e && (e.isAuthError || (e.message && (e.message.includes('401') || e.message.includes('Unauthorized'))))) {
+                // Token expired/invalid, Auth already handled redirect
                 return;
             }
-            this.showToast('⚠️ Gagal sinkronisasi: ' + (e.message || 'Koneksi bermasalah'));
+            this.showToast('⚠️ Gagal sinkronisasi: ' + ((e && e.message) || 'Koneksi bermasalah'));
         } finally {
             this.isSyncing = false;
         }
@@ -1288,7 +1351,8 @@ window.app = {
         }
     },
 
-    clearImage() {
+    clearImage(markPending = true) {
+        this._imageLoadToken = (this._imageLoadToken || 0) + 1;
         document.getElementById('entryImage').value = '';
         document.getElementById('imageFileName').innerText = '';
         const img = document.getElementById('imagePreview');
@@ -1296,7 +1360,7 @@ window.app = {
 
         document.getElementById('uploadPlaceholder').style.display = 'block';
         document.getElementById('previewContainer').style.display = 'none';
-        this.pendingImageClear = true;
+        if (markPending) this.pendingImageClear = true;
     },
 
     // --- CRUD ---
@@ -1397,7 +1461,7 @@ window.app = {
             highlight,
             pinned,
             hasImage,
-            timestamp: id ? (this.data.find(i => i.id === id)?.timestamp || Date.now()) : Date.now()
+            timestamp: id ? (this.data.find(i => String(i.id) === String(id))?.timestamp || Date.now()) : Date.now()
         };
 
         try {
@@ -1411,12 +1475,18 @@ window.app = {
 
             // Save to Cloud (source of truth)
             await Auth.saveEntry(payload);
+            this.lastSyncETag = null;
 
-            // CLOUD-LOCAL SYNC: Immediately cache image blob in local IndexedDB to avoid re-fetching
-            if (imageData && this.db && typeof this.db.saveImage === 'function') {
-                await this.db.saveImage(entry.id, imageData);
-            } else if (this.pendingImageClear && this.db && typeof this.db.deleteImage === 'function') {
-                await this.db.deleteImage(entry.id);
+            // CLOUD-LOCAL SYNC: Immediately cache image blob in local IndexedDB to avoid re-fetching.
+            // Local cache failures are non-fatal: cloud write already succeeded.
+            try {
+                if (imageData && this.db && typeof this.db.saveImage === 'function') {
+                    await this.db.saveImage(entry.id, imageData);
+                } else if (this.pendingImageClear && this.db && typeof this.db.deleteImage === 'function') {
+                    await this.db.deleteImage(entry.id);
+                }
+            } catch (cacheErr) {
+                console.warn('⚠️ Local image cache update failed:', cacheErr);
             }
 
             // BUG FIX: Instead of manually pushing to this.data (which causes desync),
@@ -1426,12 +1496,18 @@ window.app = {
                 const freshData = await Auth.fetchEntries();
                 if (Array.isArray(freshData)) {
                     this.data = freshData;
-                    // Also update local cache
-                    await this.db.bulkPut('entries', this.data);
+                    this.lastSyncETag = freshData.etag || null;
+                    // Also update local cache (non-fatal)
+                    try {
+                        await this.db.bulkPut('entries', this.data);
+                    } catch (cacheErr) {
+                        console.warn('⚠️ Local entries cache update failed:', cacheErr);
+                    }
                 }
             } catch (fetchErr) {
                 // If fresh fetch fails, do optimistic update as fallback
                 console.warn('Post-save sync failed, using optimistic update:', fetchErr);
+                this.lastSyncETag = null;
                 if (id) {
                     const index = this.data.findIndex(item => String(item.id) === String(id));
                     if (index > -1) {
@@ -1453,7 +1529,9 @@ window.app = {
 
         } catch (error) {
             console.error('Save entry error:', error);
-            this.showToast('❌ Error menyimpan ke Cloud: ' + error.message);
+            if (!error || !error.isAuthError) {
+                this.showToast('❌ Error menyimpan ke Cloud: ' + (error && error.message ? error.message : 'Terjadi kesalahan'));
+            }
         } finally {
             this.isSaving = false;
             this._resetSaveButton(submitBtn);
@@ -1496,21 +1574,23 @@ window.app = {
 
             try {
                 await Auth.deleteEntry(this.deleteTargetId);
-                if (this.db && typeof this.db.deleteFull === 'function') {
-                    await this.db.deleteFull(this.deleteTargetId);
+                this.lastSyncETag = null;
+                try {
+                    if (this.db && typeof this.db.deleteFull === 'function') {
+                        await this.db.deleteFull(this.deleteTargetId);
+                    }
+                } catch (cacheErr) {
+                    console.warn('⚠️ Local cache delete failed:', cacheErr);
                 }
                 this.data = this.data.filter(item => String(item.id) !== String(this.deleteTargetId));
                 this.showToast('✅ Catatan dihapus (Cloud)');
                 this.renderList();
             } catch (error) {
                 console.error('Delete error:', error);
-                // Check if it's a network error
-                if (error.message && (error.message.includes('fetch') || error.message.includes('network'))) {
-                    if (typeof ConnectionMonitor !== 'undefined') {
-                        ConnectionMonitor.showBanner('error');
-                    }
+                // Network/timeout failures are already reported by fetchWithTimeout.
+                if (!error || !error.isAuthError) {
+                    this.showToast('❌ Gagal menghapus: ' + (error && error.message ? error.message : 'Terjadi kesalahan'));
                 }
-                this.showToast('❌ Gagal menghapus: ' + error.message);
             }
         }
         this.closeDeleteModal();
@@ -1553,6 +1633,7 @@ window.app = {
             this.showProgress(0, 'Menghapus Data', 'Membersihkan Cloud...');
 
             await Auth.resetCloud();
+            this.lastSyncETag = null;
 
             // BUG FIX: Also clear local IndexedDB cache to prevent stale data
             try {
@@ -1569,13 +1650,10 @@ window.app = {
             this.closeResetModal();
         } catch (e) {
             console.error('Reset error:', e);
-            // Check if it's a network error
-            if (e.message && (e.message.includes('fetch') || e.message.includes('network'))) {
-                if (typeof ConnectionMonitor !== 'undefined') {
-                    ConnectionMonitor.showBanner('error');
-                }
+            // Network/timeout failures are already reported by fetchWithTimeout.
+            if (!e || !e.isAuthError) {
+                this.showToast('❌ Gagal reset: ' + (e && e.message ? e.message : 'Terjadi kesalahan'));
             }
-            this.showToast('❌ Gagal reset: ' + e.message);
         } finally {
             this.hideProgress();
         }
@@ -1623,7 +1701,9 @@ window.app = {
         document.getElementById('entryHighlight').checked = !!item.highlight;
         document.getElementById('entryPin').checked = !!item.pinned;
 
+        this.pendingImageClear = false;
         if (item.hasImage) {
+            const loadToken = ++this._imageLoadToken;
             (async () => {
                 let imageData = null;
                 if (this.db && typeof this.db.getImage === 'function') {
@@ -1632,30 +1712,39 @@ window.app = {
                 if (!imageData) {
                     imageData = await Auth.fetchImage(item.id);
                     if (imageData && this.db && typeof this.db.saveImage === 'function') {
-                        await this.db.saveImage(item.id, imageData);
+                        try {
+                            await this.db.saveImage(item.id, imageData);
+                        } catch (cacheErr) {
+                            console.warn('⚠️ Local image cache update failed:', cacheErr);
+                        }
                     }
                 }
+                // Modal changed / user cleared image while loading: discard stale result.
+                if (loadToken !== this._imageLoadToken) return;
                 if (imageData) {
                     const img = document.getElementById('imagePreview');
                     img.src = imageData;
                     document.getElementById('uploadPlaceholder').style.display = 'none';
                     document.getElementById('previewContainer').style.display = 'block';
                 } else {
-                    this.clearImage();
+                    // Image could not be loaded (e.g. transient network failure).
+                    // Do NOT mark pendingImageClear: saving metadata must not wipe the stored image.
+                    this.clearImage(false);
                 }
             })().catch(() => {
-                this.clearImage();
+                if (loadToken !== this._imageLoadToken) return;
+                this.clearImage(false);
             });
         } else {
-            this.clearImage();
+            this.clearImage(false);
         }
-        this.pendingImageClear = false;
         document.getElementById('modalTitle').innerText = 'Edit Catatan';
         this.openModal(true);
     },
 
     async toggleHighlight(id) {
         if (this.isSaving) return; // Prevent concurrent modification
+        if (!this.canPerformWriteOperation()) return;
         const entry = this.data.find(i => String(i.id) === String(id));
         if (!entry) return;
         this.isSaving = true;
@@ -1667,11 +1756,12 @@ window.app = {
             // Optimistic update
             this.renderList();
             await Auth.saveEntry(entry);
+            this.lastSyncETag = null;
         } catch (e) {
             console.error('Highlight error', e);
             entry.highlight = !entry.highlight; // Revert
             this.renderList();
-            this.showToast('Gagal update highlight');
+            if (!e || !e.isAuthError) this.showToast('Gagal update highlight');
         } finally {
             this.isSaving = false;
         }
@@ -1679,6 +1769,7 @@ window.app = {
 
     async togglePin(id) {
         if (this.isSaving) return; // Prevent concurrent modification
+        if (!this.canPerformWriteOperation()) return;
         const entry = this.data.find(i => String(i.id) === String(id));
         if (!entry) return;
         this.isSaving = true;
@@ -1690,11 +1781,12 @@ window.app = {
             // Optimistic update
             this.renderList();
             await Auth.saveEntry(entry);
+            this.lastSyncETag = null;
         } catch (e) {
             console.error('Pin error', e);
             entry.pinned = !entry.pinned; // Revert
             this.renderList();
-            this.showToast('Gagal update pin');
+            if (!e || !e.isAuthError) this.showToast('Gagal update pin');
         } finally {
             this.isSaving = false;
         }
@@ -1863,6 +1955,9 @@ window.app = {
             const titleSafe = this.escapeHtml(item.title);
             const reasonSafe = this.escapeHtml(item.reason);
             const typeSafe = this.escapeHtml(item.type);
+            const validTypes = ['saham', 'kripto', 'barang', 'peristiwa', 'lainnya'];
+            const typeClass = validTypes.includes(item.type) ? item.type : 'lainnya';
+            const dateSafe = this.escapeHtml(this.formatDate(item.date));
 
             card.className = `journal-card ${item.highlight ? 'highlighted' : ''}`;
 
@@ -1870,10 +1965,10 @@ window.app = {
             card.innerHTML = `
                  <div class="card-header">
                      <div class="card-title-group">
-                          <span class="card-date">${this.formatDate(item.date)}</span>
+                          <span class="card-date">${dateSafe}</span>
                           <h3 class="card-title">${titleSafe}</h3>
                           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                            <span class="card-badge badge-${typeSafe}">${typeSafe}</span>
+                            <span class="card-badge badge-${typeClass}">${typeSafe}</span>
                             ${item.amount ? `<span class="card-badge" style="background:var(--bg-glass);color:var(--text-main);border:1px solid var(--border-color);">${new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR' }).format(item.amount)}</span>` : ''}
                           </div>
                       </div>
@@ -1915,7 +2010,11 @@ window.app = {
         });
 
         listContainer.appendChild(fragment);
-        setTimeout(() => this.loadImagesLazy(), 100);
+        if (this._lazyImageTimer) clearTimeout(this._lazyImageTimer);
+        this._lazyImageTimer = setTimeout(() => {
+            this._lazyImageTimer = null;
+            this.loadImagesLazy();
+        }, 100);
     },
 
     async loadImagesLazy() {
@@ -2074,7 +2173,8 @@ window.app = {
             document.getElementById('entryDate').value = this.getLocalDateString();
             // document.getElementById('entryAmount').value = ''; // Removed from UI
             document.getElementById('modalTitle').innerText = 'Tambah Catatan';
-            this.clearImage();
+            this.clearImage(false);
+            this.pendingImageClear = false;
         }
         document.getElementById('entryModal').classList.add('open');
     },
@@ -2085,9 +2185,14 @@ window.app = {
 
     showToast(msg) {
         const t = document.getElementById('toast');
+        if (!t) return;
+        if (this.toastTimer) clearTimeout(this.toastTimer);
         t.innerText = msg;
         t.className = 'toast show';
-        setTimeout(() => t.className = 'toast', 3000);
+        this.toastTimer = setTimeout(() => {
+            t.className = 'toast';
+            this.toastTimer = null;
+        }, 3000);
     },
 
     // --- GENERIC MODALS ---
@@ -2097,14 +2202,33 @@ window.app = {
             document.getElementById('alertTitle').innerText = title;
             document.getElementById('alertMessage').innerText = message;
 
+            const previousFocus = document.activeElement;
             const btn = document.getElementById('alertOkBtn');
-            const handler = () => {
+
+            const cleanup = () => {
                 el.classList.remove('open');
                 btn.removeEventListener('click', handler);
+                document.removeEventListener('keydown', onKeydown);
+                if (previousFocus && typeof previousFocus.focus === 'function') {
+                    previousFocus.focus();
+                }
                 resolve();
             };
+            const handler = () => cleanup();
+            const onKeydown = (e) => {
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    cleanup();
+                } else if (e.key === 'Tab') {
+                    e.preventDefault();
+                    btn.focus();
+                }
+            };
+
             btn.addEventListener('click', handler);
+            document.addEventListener('keydown', onKeydown);
             el.classList.add('open');
+            btn.focus();
         });
     },
 
@@ -2114,6 +2238,7 @@ window.app = {
             document.getElementById('gConfirmTitle').innerText = title;
             document.getElementById('gConfirmMessage').innerText = message;
 
+            const previousFocus = document.activeElement;
             const yesBtn = document.getElementById('gConfirmYesBtn');
             const noBtn = document.getElementById('gConfirmCancelBtn');
 
@@ -2121,14 +2246,33 @@ window.app = {
                 el.classList.remove('open');
                 yesBtn.removeEventListener('click', onYes);
                 noBtn.removeEventListener('click', onNo);
+                document.removeEventListener('keydown', onKeydown);
+                if (previousFocus && typeof previousFocus.focus === 'function') {
+                    previousFocus.focus();
+                }
             };
 
             const onYes = () => { cleanup(); resolve(true); };
             const onNo = () => { cleanup(); resolve(false); };
+            const onKeydown = (e) => {
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    onNo();
+                } else if (e.key === 'Tab') {
+                    e.preventDefault();
+                    if (document.activeElement === yesBtn) {
+                        noBtn.focus();
+                    } else {
+                        yesBtn.focus();
+                    }
+                }
+            };
 
             yesBtn.addEventListener('click', onYes);
             noBtn.addEventListener('click', onNo);
+            document.addEventListener('keydown', onKeydown);
             el.classList.add('open');
+            noBtn.focus();
         });
     },
 
@@ -2180,12 +2324,14 @@ window.app = {
         // Format: WhatsApp Friendly - Clean & Simple
         const lines = dataToExport.map((i, index) => {
             const date = this.formatDate(i.date);
-            const type = i.type.toUpperCase();
+            const type = String(i.type || 'lainnya').toUpperCase();
+            const title = String(i.title || 'Untitled');
+            const reasonText = i.reason ? String(i.reason) : '';
 
             // Format notes with bullet points for multi-line
             let notesSection = '';
-            if (i.reason && i.reason.trim()) {
-                const noteLines = i.reason
+            if (reasonText.trim()) {
+                const noteLines = reasonText
                     .split('\n')
                     .map(line => line.trim())
                     .filter(line => line.length > 0);
@@ -2197,7 +2343,7 @@ window.app = {
                 }
             }
 
-            return `*${index + 1}. ${i.title}*\n${date} | ${type}${notesSection}`;
+            return `*${index + 1}. ${title}*\n${date} | ${type}${notesSection}`;
         });
 
         const header = `*JURNAL KEUANGAN*\n${dataToExport.length} Catatan • ${new Date().toLocaleDateString('id-ID')}\n${'─'.repeat(20)}\n\n`;
@@ -2254,8 +2400,11 @@ window.app = {
         header += `Total: ${dataToExport.length} catatan\n${'='.repeat(40)}\n\n`;
 
         const body = dataToExport.map((i, idx) => {
-            let entry = `${idx + 1}. ${i.date} [${i.type.toUpperCase()}]: ${i.title}`;
-            if (i.reason && i.reason.trim()) entry += `\n   Catatan: ${i.reason}`;
+            const type = String(i.type || 'lainnya').toUpperCase();
+            const title = String(i.title || 'Untitled');
+            const reasonText = i.reason ? String(i.reason) : '';
+            let entry = `${idx + 1}. ${i.date || '-'} [${type}]: ${title}`;
+            if (reasonText.trim()) entry += `\n   Catatan: ${reasonText}`;
             return entry;
         }).join('\n\n');
 
@@ -2298,7 +2447,7 @@ window.app = {
     },
 
     escapeHtml(str) {
-        if (!str) return '';
+        if (str === null || str === undefined || str === '') return '';
         return String(str)
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')

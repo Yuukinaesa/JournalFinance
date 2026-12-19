@@ -8,7 +8,7 @@
  * ======================================================================
  */
 
-const CACHE_VERSION = 'journal-finance-v2.8.0';
+const CACHE_VERSION = 'journal-finance-v2.9.0';
 const CACHE_NAME = `${CACHE_VERSION}-static`;
 const CACHE_DYNAMIC = `${CACHE_VERSION}-dynamic`;
 const CACHE_IMAGES = `${CACHE_VERSION}-images`;
@@ -54,7 +54,16 @@ self.addEventListener('install', (event) => {
     event.waitUntil(
         caches.open(CACHE_NAME)
             .then((cache) => {
-                return cache.addAll(STATIC_ASSETS);
+                // Same-origin assets are required for offline shell; cache them atomically.
+                const localAssets = STATIC_ASSETS.filter((asset) => !/^https?:\/\//i.test(asset));
+                // External assets (Google Fonts) are best-effort: a network hiccup must
+                // never fail service-worker installation and break offline support.
+                const externalAssets = STATIC_ASSETS.filter((asset) => /^https?:\/\//i.test(asset));
+                return cache.addAll(localAssets).then(() =>
+                    Promise.all(externalAssets.map((asset) =>
+                        cache.add(asset).catch(() => { /* optional third-party asset */ })
+                    ))
+                );
             })
             .then(() => {
                 return self.skipWaiting(); // Activate immediately
