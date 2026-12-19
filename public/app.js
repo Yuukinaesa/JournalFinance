@@ -830,7 +830,9 @@ window.app = {
             // Any "local only" data is considered stale/failed and should be overwritten by Cloud Truth.
 
             // 1. Fetch All Metadata from Cloud (with ETag quota optimization)
-            const cloudEntries = await Auth.fetchEntries(this.lastSyncETag);
+            // Background sync must not raise the global connection banner on a
+            // transient blip; ConnectionMonitor's own health probe handles that.
+            const cloudEntries = await Auth.fetchEntries(this.lastSyncETag, false);
             if (cloudEntries && cloudEntries.notModified) {
                 // Cloud data unchanged (304 Not Modified): zero changes, zero DOM re-render
                 return;
@@ -955,7 +957,13 @@ window.app = {
                 // Token expired/invalid, Auth already handled redirect
                 return;
             }
-            this.showToast('⚠️ Gagal sinkronisasi: ' + ((e && e.message) || 'Koneksi bermasalah'));
+            // Background sync failures are noisy and usually transient. Only notify
+            // when the browser is actually offline, otherwise retry silently.
+            if (!navigator.onLine) {
+                this.showToast('⚠️ Offline — sinkronisasi akan dicoba lagi saat koneksi pulih');
+            } else {
+                console.warn('Background sync skipped (will retry):', e && e.message ? e.message : e);
+            }
         } finally {
             this.isSyncing = false;
         }

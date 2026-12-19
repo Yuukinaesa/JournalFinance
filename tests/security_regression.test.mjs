@@ -215,6 +215,14 @@ async function run() {
         assert.equal(res.headers.get('Access-Control-Allow-Origin'), 'https://qa.journalfinance.com');
         assert.match(res.headers.get('Access-Control-Allow-Headers') || '', /If-None-Match/);
         assert.match(res.headers.get('Access-Control-Expose-Headers') || '', /ETag/);
+
+        // GitHub Pages frontend must be an allowed origin (was causing "Failed to fetch").
+        const pages = await worker.fetch(new Request('http://localhost/api/entries', {
+            method: 'OPTIONS',
+            headers: { Origin: 'https://yuukinaesa.github.io' }
+        }), env, ctx);
+        assert.equal(pages.status, 200);
+        assert.equal(pages.headers.get('Access-Control-Allow-Origin'), 'https://yuukinaesa.github.io');
     });
 
     await test('ETag 304 response includes ETag and succeeds cross-origin', async () => {

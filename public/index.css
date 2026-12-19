@@ -300,9 +300,9 @@ h1 {
 
 /* --- Controls Bar --- */
 .controls-bar {
-    background-color: var(--bg-glass);
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
+    /* Solid surface: large backdrop-filter blurs repaint on every scroll frame
+       and make scrolling feel heavy, especially on low-end laptops/phones. */
+    background-color: var(--bg-card);
     padding: 20px;
     border-radius: var(--radius-xl);
     border: 1px solid var(--border-glass);
@@ -501,6 +501,9 @@ select option {
     transition: box-shadow 0.2s ease, border-color 0.2s ease;
     position: relative;
     overflow: hidden;
+    /* Skip rendering work for cards far outside the viewport. */
+    content-visibility: auto;
+    contain-intrinsic-size: auto 240px;
 }
 
 .journal-card:hover {
@@ -1052,8 +1055,9 @@ select option {
     align-items: center;
     gap: 20px;
     padding: 20px 28px;
-    backdrop-filter: blur(24px) saturate(180%);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    /* No backdrop blur here: the banner is fixed and animated, so blurring the
+       whole viewport behind it causes scroll jank. */
+    background-color: var(--bg-card);
     overflow: hidden;
 }
 
@@ -1618,4 +1622,16 @@ select option {
 /* Dark mode adjustments */
 [data-theme="dark"] .connection-banner .connection-content {
     border-bottom-color: rgba(255, 255, 255, 0.1);
+}
+
+/* Respect users who prefer less motion; also reduces scroll-time paint work. */
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+    }
 }

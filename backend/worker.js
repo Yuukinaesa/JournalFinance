@@ -49,7 +49,8 @@ export default {
         const requestOrigin = request.headers.get('Origin');
         const allowedOrigins = [
             'https://catatan.arfan-hidayat-priyantono.workers.dev',
-            'https://journal-finance.pages.dev', // If deployed to Pages
+            'https://journal-finance.pages.dev', // Cloudflare Pages
+            'https://yuukinaesa.github.io', // GitHub Pages (frontend)
             env.ALLOWED_ORIGIN // Custom origin from environment variable
         ].filter(Boolean); // Remove undefined values
 

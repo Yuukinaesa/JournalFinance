@@ -331,7 +331,7 @@ class Auth {
 
     // --- FULL CLOUD API ---
 
-    static async fetchEntries(etag = null) {
+    static async fetchEntries(etag = null, trackConnection = true) {
         await this.ensureToken();
         if (!this.isAuthenticated()) return [];
         try {
@@ -341,7 +341,7 @@ class Auth {
             }
             const res = await fetchWithTimeout(`${API_CONFIG.BASE_URL}/api/entries`, {
                 headers
-            });
+            }, API_CONFIG.TIMEOUT, trackConnection);
 
             if (res.status === 304) {
                 const empty = [];
