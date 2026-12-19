@@ -82,6 +82,9 @@
 html {
     scroll-behavior: auto;
     -webkit-text-size-adjust: 100%;
+    /* `clip` prevents horizontal scroll without turning <body> into a scroll
+       container (which `overflow-x: hidden` does and hurts scroll smoothness). */
+    overflow-x: clip;
 }
 
 * {
@@ -97,7 +100,7 @@ body {
     color: var(--text-main);
     line-height: 1.6;
     min-height: 100vh;
-    overflow-x: hidden;
+    overflow-x: clip;
     position: relative;
     transition: background-color 0.3s ease, color 0.3s ease;
 }
@@ -501,9 +504,6 @@ select option {
     transition: box-shadow 0.2s ease, border-color 0.2s ease;
     position: relative;
     overflow: hidden;
-    /* Skip rendering work for cards far outside the viewport. */
-    content-visibility: auto;
-    contain-intrinsic-size: auto 240px;
 }
 
 .journal-card:hover {
