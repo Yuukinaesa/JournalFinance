@@ -94,14 +94,17 @@ class MockD1Database {
                 entry.type = bindings[2];
                 entry.amount = bindings[3];
                 entry.reason = bindings[4];
-                if (bindings.length >= 12) {
-                    entry.highlight = bindings[5];
-                    entry.pinned = bindings[6];
+                entry.highlight = bindings[5];
+                entry.pinned = bindings[6];
+                if (lowerSql.includes('image_data=?')) {
+                    // Update-with-image: highlight, pinned, has_image, image_data, timestamp
                     entry.has_image = bindings[7];
                     entry.image_data = bindings[8];
                     entry.timestamp = bindings[9];
                 } else {
-                    entry.timestamp = bindings[bindings.length - 3];
+                    // Metadata-only update: highlight, pinned, timestamp; has_image derived from stored image_data
+                    entry.timestamp = bindings[7];
+                    entry.has_image = entry.image_data ? 1 : 0;
                 }
             }
             return { meta: { changes: entry ? 1 : 0 } };
@@ -342,6 +345,17 @@ async function run() {
         const auth = { Authorization: `Bearer ${token}` };
         const baseEntry = { id: 'img_entry_1', date: '2026-05-01', type: 'saham', amount: 0, title: 'Foto', reason: '', highlight: false, pinned: false, timestamp: Date.now() };
 
+        // Phantom flag: hasImage=true with no image data -> server must store has_image=0
+        const phantom = await worker.fetch(req('POST', '/api/entries', {
+            ...baseEntry,
+            id: 'img_entry_phantom',
+            hasImage: true
+        }, auth), env, ctx);
+        assert.equal(phantom.status, 200);
+        const phantomStored = env.DB.entries.find(e => e.id === 'img_entry_phantom');
+        assert.equal(phantomStored.has_image, 0);
+        assert.equal(phantomStored.image_data, null);
+
         // Provide image data while claiming hasImage=false -> server must store has_image=1
         const create = await worker.fetch(req('POST', '/api/entries', {
             ...baseEntry,
@@ -363,6 +377,72 @@ async function run() {
         stored = env.DB.entries.find(e => e.id === 'img_entry_1');
         assert.equal(stored.has_image, 0);
         assert.equal(stored.image_data, null);
+    });
+
+    await test('Preferences reject invalid JSON before writing', async () => {
+        const env = makeEnv();
+        const { token, userId } = await registerAndLogin(env, 'prefs@example.com', 'prefsuser');
+        const auth = { Authorization: `Bearer ${token}` };
+        const userBefore = env.DB.users.find(u => u.id === userId);
+
+        // Malformed string must be rejected and must not overwrite stored preferences
+        const badString = await worker.fetch(req('PUT', '/api/user/preferences', { preferences: '{bad json' }, auth), env, ctx);
+        assert.equal(badString.status, 400);
+        assert.equal(userBefore.preferences, null);
+        const getAfterBad = await worker.fetch(req('GET', '/api/user/preferences', null, auth), env, ctx);
+        assert.equal(getAfterBad.status, 200);
+        assert.deepEqual((await getAfterBad.json()).preferences, {});
+
+        // JSON primitive is not a preferences object
+        const primitive = await worker.fetch(req('PUT', '/api/user/preferences', { preferences: '123' }, auth), env, ctx);
+        assert.equal(primitive.status, 400);
+        assert.equal(userBefore.preferences, null);
+
+        // Valid object persists and round-trips
+        const good = await worker.fetch(req('PUT', '/api/user/preferences', { preferences: { theme: 'dark', excludedTxts: ['a'] } }, auth), env, ctx);
+        assert.equal(good.status, 200);
+        assert.deepEqual((await good.json()).preferences, { theme: 'dark', excludedTxts: ['a'] });
+        const getGood = await worker.fetch(req('GET', '/api/user/preferences', null, auth), env, ctx);
+        assert.deepEqual((await getGood.json()).preferences, { theme: 'dark', excludedTxts: ['a'] });
+    });
+
+    await test('Bulk sync derives has_image from actual image data', async () => {
+        const env = makeEnv();
+        const { token } = await registerAndLogin(env, 'syncimg@example.com', 'syncimguser');
+        const auth = { Authorization: `Bearer ${token}` };
+        const now = Date.now();
+
+        const first = await worker.fetch(req('POST', '/api/data/sync', {
+            entries: [
+                { id: 'sync_phantom', date: '2026-01-01', title: 'Phantom', type: 'saham', amount: 0, hasImage: true, timestamp: now },
+                { id: 'sync_with_img', date: '2026-01-02', title: 'With Image', type: 'saham', amount: 0, hasImage: false, imageData: 'data:image/png;base64,' + btoa('hello'), timestamp: now }
+            ]
+        }, auth), env, ctx);
+        assert.equal(first.status, 200);
+
+        let phantom = env.DB.entries.find(e => e.id === 'sync_phantom');
+        let withImg = env.DB.entries.find(e => e.id === 'sync_with_img');
+        assert.equal(phantom.has_image, 0);
+        assert.equal(phantom.image_data, null);
+        assert.equal(withImg.has_image, 1);
+        assert.ok(withImg.image_data);
+
+        // Metadata-only update must preserve image_data and keep coherent has_image
+        const second = await worker.fetch(req('POST', '/api/data/sync', {
+            entries: [
+                { id: 'sync_phantom', date: '2026-01-03', title: 'Phantom Updated', type: 'saham', amount: 0, hasImage: true, timestamp: now + 1 },
+                { id: 'sync_with_img', date: '2026-01-04', title: 'Image Updated', type: 'saham', amount: 0, hasImage: false, timestamp: now + 2 }
+            ]
+        }, auth), env, ctx);
+        assert.equal(second.status, 200);
+
+        phantom = env.DB.entries.find(e => e.id === 'sync_phantom');
+        withImg = env.DB.entries.find(e => e.id === 'sync_with_img');
+        assert.equal(phantom.has_image, 0);
+        assert.equal(phantom.title, 'Phantom Updated');
+        assert.equal(withImg.has_image, 1, 'stored image must stay flagged after metadata-only sync');
+        assert.ok(withImg.image_data, 'stored image_data must be preserved');
+        assert.equal(withImg.title, 'Image Updated');
     });
 
     await test('Static 404 fallback preserves 404 status', async () => {

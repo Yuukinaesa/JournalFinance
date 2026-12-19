@@ -55,27 +55,28 @@ class MockD1Database {
     _execute(sql, bindings, mode) {
         // Simple mock logic for SELECT, INSERT, DELETE
         // This is a simplified in-memory DB for testing logic flow
+        const sqlLower = sql.toLowerCase();
 
         let result = null;
 
-        if (sql.includes('INSERT INTO users')) {
+        if (sqlLower.includes('insert into users')) {
             const [email, username, password_hash] = bindings;
             const id = ++this.lastId;
             const newUser = { id, email, username, password_hash, token_version: 1 };
             this.users.push(newUser);
             result = { meta: { last_row_id: id } };
         }
-        else if (sql.includes('SELECT id FROM users WHERE username')) {
+        else if (sqlLower.includes('from users where username')) {
             const [username] = bindings;
             const user = this.users.find(u => u.username === username);
             result = mode === 'first' ? user : { results: [user].filter(Boolean) };
         }
-        else if (sql.includes('SELECT * FROM users WHERE email')) {
+        else if (sqlLower.includes('from users where email')) {
             const [email] = bindings;
             const user = this.users.find(u => u.email === email);
             result = mode === 'first' ? user : { results: [user].filter(Boolean) };
         }
-        else if (sql.includes('FROM users WHERE id')) {
+        else if (sqlLower.includes('from users where id')) {
             const [id] = bindings;
             const user = this.users.find(u => u.id === id);
             result = mode === 'first' ? user : { results: [user].filter(Boolean) };

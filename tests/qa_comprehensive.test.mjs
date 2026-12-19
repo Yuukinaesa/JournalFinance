@@ -136,9 +136,14 @@ class MockD1Database {
                 entry.reason = bindings[4];
                 entry.highlight = bindings[5];
                 entry.pinned = bindings[6];
-                entry.has_image = bindings[7];
-                entry.image_data = bindings[8];
-                entry.timestamp = bindings[9];
+                if (lowerSql.includes('image_data=?')) {
+                    entry.has_image = bindings[7];
+                    entry.image_data = bindings[8];
+                    entry.timestamp = bindings[9];
+                } else {
+                    entry.timestamp = bindings[7];
+                    entry.has_image = entry.image_data ? 1 : 0;
+                }
             }
             return { meta: { changes: entry ? 1 : 0 } };
         }

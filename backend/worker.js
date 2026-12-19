@@ -313,11 +313,22 @@ export default {
                             return new Response(JSON.stringify({ error: 'Preferences too large (max 50KB)' }), { status: 400, headers: corsHeaders });
                         }
 
+                        // VALIDATE BEFORE WRITE: never persist unparseable or non-object preferences
+                        let parsedPreferences;
+                        try {
+                            parsedPreferences = JSON.parse(prefString);
+                        } catch {
+                            return new Response(JSON.stringify({ error: 'Invalid preferences format' }), { status: 400, headers: corsHeaders });
+                        }
+                        if (!parsedPreferences || typeof parsedPreferences !== 'object' || Array.isArray(parsedPreferences)) {
+                            return new Response(JSON.stringify({ error: 'Invalid preferences format' }), { status: 400, headers: corsHeaders });
+                        }
+
                         await env.DB.prepare('UPDATE users SET preferences = ? WHERE id = ?')
                             .bind(prefString, user.id)
                             .run();
 
-                        return new Response(JSON.stringify({ success: true, preferences: JSON.parse(prefString) }), { headers: corsHeaders });
+                        return new Response(JSON.stringify({ success: true, preferences: parsedPreferences }), { headers: corsHeaders });
                     } catch {
                         return new Response(JSON.stringify({ error: 'Invalid data' }), { status: 400, headers: corsHeaders });
                     }
@@ -451,7 +462,6 @@ export default {
                         // 7. Boolean Validation
                         const highlight = !!e.highlight;
                         const pinned = !!e.pinned;
-                        let hasImage = !!e.hasImage;
 
                         // 8. Timestamp Validation
                         let timestamp = Date.now();
@@ -465,8 +475,6 @@ export default {
                         // 9. Image Data Validation (base64, max ~10MB)
                         const exists = await env.DB.prepare('SELECT id, image_data FROM entries WHERE id = ? AND user_id = ?').bind(e.id, user.id).first();
                         let imageDataToSave = null;
-
-                        let imageExplicitlyCleared = false;
                         if (e.imageData !== undefined) {
                             if (e.imageData !== null) {
                                 if (typeof e.imageData !== 'string') {
@@ -476,20 +484,15 @@ export default {
                                     return new Response(JSON.stringify({ error: 'Invalid image format or size' }), { status: 400, headers: corsHeaders });
                                 }
                                 imageDataToSave = e.imageData;
-                            } else {
-                                imageExplicitlyCleared = true;
                             }
+                            // e.imageData === null explicitly clears the image (imageDataToSave stays null)
                         } else {
                             imageDataToSave = exists ? exists.image_data : null;
                         }
 
-                        // DATA INTEGRITY: has_image must always reflect stored image_data.
-                        // A cleared image forces 0; a provided image forces 1; otherwise preserve/trust flag.
-                        if (imageExplicitlyCleared) {
-                            hasImage = false;
-                        } else if (imageDataToSave) {
-                            hasImage = true;
-                        }
+                        // DATA INTEGRITY: has_image is always derived from stored image_data.
+                        // Client-provided hasImage flags are ignored to prevent phantom images.
+                        const hasImage = !!imageDataToSave;
 
                         // SAVE TO DATABASE (with validated data)
                         await env.DB.batch([
@@ -677,10 +680,10 @@ export default {
 
         if (identifier.includes('@')) {
             // It's an email
-            user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(identifier.toLowerCase()).first();
+            user = await env.DB.prepare('SELECT id, email, username, password_hash, token_version, preferences FROM users WHERE email = ?').bind(identifier.toLowerCase()).first();
         } else {
             // It's a username
-            user = await env.DB.prepare('SELECT * FROM users WHERE username = ?').bind(identifier).first();
+            user = await env.DB.prepare('SELECT id, email, username, password_hash, token_version, preferences FROM users WHERE username = ?').bind(identifier).first();
         }
 
         // SECURITY: Constant-time comparison to prevent timing attacks
@@ -766,10 +769,14 @@ export default {
             // 2. Update metadata ONLY (PRESERVE existing image_data)
             // BUG FIX: Previously this always set image_data=null during sync,
             // silently deleting all images. Now we only update metadata fields.
+            // DATA INTEGRITY: has_image is derived from the stored image_data column,
+            // never from the client-supplied hasImage flag.
             const updateMetadataStmt = env.DB.prepare(`
                 UPDATE entries SET
                 date=?, title=?, type=?, amount=?, reason=?, 
-                highlight=?, pinned=?, has_image=?, timestamp=?,
+                highlight=?, pinned=?,
+                has_image=CASE WHEN image_data IS NOT NULL AND image_data != '' THEN 1 ELSE 0 END,
+                timestamp=?,
                 last_synced=CAST(strftime('%s', 'now') AS INTEGER)
                 WHERE id = ? AND user_id = ?
             `);
@@ -810,7 +817,6 @@ export default {
 
                 const highlight = !!e.highlight ? 1 : 0;
                 const pinned = !!e.pinned ? 1 : 0;
-                let hasImage = !!e.hasImage ? 1 : 0;
 
                 let timestamp = parseInt(e.timestamp);
                 if (isNaN(timestamp) || timestamp < 0 || timestamp > Date.now() + CONSTANTS.MAX_FUTURE_TIMESTAMP_MS) {
@@ -822,13 +828,13 @@ export default {
                 if (hasExplicitImageData) {
                     if (typeof e.imageData === 'string' && this.isValidBase64Image(e.imageData)) {
                         imageData = e.imageData;
-                        hasImage = 1;
                     } else {
                         // Invalid image, clear it
-                        hasImage = 0;
                         imageData = null;
                     }
                 }
+                // DATA INTEGRITY: has_image always mirrors actual image_data
+                const hasImage = imageData ? 1 : 0;
 
                 // Push Insert (for new entries only)
                 batchStmts.push(insertStmt.bind(
@@ -848,7 +854,7 @@ export default {
                     // No image data in payload - preserve existing image_data in DB
                     batchStmts.push(updateMetadataStmt.bind(
                         dateStr, title, type, amount, reason,
-                        highlight, pinned, hasImage, timestamp,
+                        highlight, pinned, timestamp,
                         e.id, user.id
                     ));
                 }
@@ -1113,20 +1119,19 @@ export default {
                 return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
             };
 
-            // Method 1: Try NEW method (raw bytes from hex) — used by new hashPassword
+            // SECURITY: Run both derivation variants unconditionally so the work done
+            // is independent of which variant (or neither) matches the stored hash.
             const rawSaltBytes = new Uint8Array(salt.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
-            const computedHashNew = await deriveHash(rawSaltBytes);
-
-            if (this.constantTimeCompare(computedHashNew, hash)) {
-                return true;
-            }
-
-            // Method 2: Fallback to OLD method (text-encoded hex string) — for existing hashes
             const encoder = new TextEncoder();
             const textSaltBytes = encoder.encode(salt);
-            const computedHashOld = await deriveHash(textSaltBytes);
+            const [computedHashNew, computedHashOld] = await Promise.all([
+                deriveHash(rawSaltBytes), // NEW method (raw bytes) — used by hashPassword
+                deriveHash(textSaltBytes) // OLD fallback (text-encoded hex) — existing hashes
+            ]);
 
-            return this.constantTimeCompare(computedHashOld, hash);
+            const matchNew = this.constantTimeCompare(computedHashNew, hash);
+            const matchOld = this.constantTimeCompare(computedHashOld, hash);
+            return matchNew || matchOld;
         }
 
         // LEGACY: Support old SHA-256 hashes (for migration period)

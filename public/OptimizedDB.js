@@ -314,14 +314,42 @@ class OptimizedJournalDB {
         // Fast count
         const entryCount = await this.countStore(this.entryStore);
         const imageCount = await this.countStore(this.imageStore);
+        const entriesWithImages = await this.countEntriesWithImages();
 
         return {
             totalEntries: entryCount,
             totalImages: imageCount,
-            // entriesWithImages calculation usually requires iteration, skip for speed or do separate index query
-            // For now just return totals
-            entriesWithImages: 0 // Placeholder to avoid full scan
+            entriesWithImages
         };
+    }
+
+    /**
+     * Count images whose entry still exists (ignores orphaned image records)
+     */
+    async countEntriesWithImages() {
+        try {
+            const tx = this.db.transaction([this.entryStore, this.imageStore], 'readonly');
+            const entryKeysReq = tx.objectStore(this.entryStore).getAllKeys();
+            const imageKeysReq = tx.objectStore(this.imageStore).getAllKeys();
+            return await new Promise((resolve) => {
+                let entryKeys = null;
+                let imageKeys = null;
+                let settled = false;
+                const maybeResolve = () => {
+                    if (settled || entryKeys === null || imageKeys === null) return;
+                    settled = true;
+                    const entrySet = new Set(entryKeys.map(k => String(k)));
+                    resolve(imageKeys.filter(k => entrySet.has(String(k))).length);
+                };
+                entryKeysReq.onsuccess = () => { entryKeys = entryKeysReq.result || []; maybeResolve(); };
+                imageKeysReq.onsuccess = () => { imageKeys = imageKeysReq.result || []; maybeResolve(); };
+                const fail = () => { if (!settled) { settled = true; resolve(0); } };
+                entryKeysReq.onerror = fail;
+                imageKeysReq.onerror = fail;
+            });
+        } catch {
+            return 0;
+        }
     }
 
     async countStore(storeName) {

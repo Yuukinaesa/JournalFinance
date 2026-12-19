@@ -317,6 +317,11 @@ window.app = {
                     localStorage.removeItem('APP_STATUS');
                     this.closeResetModal();
                 }
+            }).catch(err => {
+                console.error('Failed to reload entries after operation:', err);
+                localStorage.removeItem('APP_STATUS');
+                this.hideProgress();
+                this.showToast('❌ Gagal memuat ulang data. Silakan muat ulang halaman.');
             });
         }
     },
@@ -1215,8 +1220,28 @@ window.app = {
             if (event.target === logoutModal) this.closeLogoutModal();
         });
 
-        // Keyboard: Escape to close modals (Accessibility)
+        // Keyboard: Escape to close modals, Tab trap inside entry modal (Accessibility)
         document.addEventListener('keydown', (e) => {
+            if (e.key === 'Tab') {
+                const openEntryModal = document.getElementById('entryModal');
+                if (openEntryModal && openEntryModal.classList.contains('open')) {
+                    const focusables = Array.from(openEntryModal.querySelectorAll(
+                        'button:not([disabled]), input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+                    )).filter(el => el.offsetParent !== null || el === document.activeElement);
+                    if (focusables.length > 0) {
+                        const first = focusables[0];
+                        const last = focusables[focusables.length - 1];
+                        if (e.shiftKey && (document.activeElement === first || !openEntryModal.contains(document.activeElement))) {
+                            e.preventDefault();
+                            last.focus();
+                        } else if (!e.shiftKey && (document.activeElement === last || !openEntryModal.contains(document.activeElement))) {
+                            e.preventDefault();
+                            first.focus();
+                        }
+                    }
+                }
+                return;
+            }
             if (e.key === 'Escape') {
                 const alertModal = document.getElementById('alertModal');
                 const confirmModal = document.getElementById('genericConfirmModal');
@@ -2184,11 +2209,25 @@ window.app = {
             this.clearImage(false);
             this.pendingImageClear = false;
         }
-        document.getElementById('entryModal').classList.add('open');
+        const modal = document.getElementById('entryModal');
+        if (!modal) return;
+        this._entryModalPreviousFocus = document.activeElement;
+        modal.classList.add('open');
+        const focusTarget = document.getElementById('entryTitle') || modal.querySelector('button, input, select, textarea');
+        if (focusTarget && typeof focusTarget.focus === 'function') {
+            focusTarget.focus();
+        }
     },
 
     closeModal() {
-        document.getElementById('entryModal').classList.remove('open');
+        const modal = document.getElementById('entryModal');
+        if (!modal) return;
+        modal.classList.remove('open');
+        const previousFocus = this._entryModalPreviousFocus;
+        this._entryModalPreviousFocus = null;
+        if (previousFocus && typeof previousFocus.focus === 'function' && document.contains(previousFocus)) {
+            previousFocus.focus();
+        }
     },
 
     showToast(msg) {
