@@ -8,7 +8,7 @@
  * ======================================================================
  */
 
-const CACHE_VERSION = 'journal-finance-v2.9.13';
+const CACHE_VERSION = 'journal-finance-v2.9.14';
 const CACHE_NAME = `${CACHE_VERSION}-static`;
 const CACHE_DYNAMIC = `${CACHE_VERSION}-dynamic`;
 const CACHE_IMAGES = `${CACHE_VERSION}-images`;
@@ -37,8 +37,7 @@ const STATIC_ASSETS = [
     './icons/icon-152x152.png',
     './icons/icon-192x192.png',
     './icons/icon-384x384.png',
-    './icons/icon-512x512.png',
-    'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Outfit:wght@500;700;800&display=swap'
+    './icons/icon-512x512.png'
 ];
 
 // Maximum cache sizes
@@ -127,10 +126,10 @@ self.addEventListener('fetch', (event) => {
     } else if (url.origin === location.origin) {
         // Same-origin: Network First, Cache Fallback (for HTML/JS)
         event.respondWith(networkFirstStrategy(request, CACHE_DYNAMIC, MAX_CACHE_SIZE.dynamic));
-    } else {
-        // External (fonts, etc): Cache First
-        event.respondWith(cacheFirstStrategy(request, CACHE_NAME));
     }
+    // Cross-origin requests (Google Fonts, etc.) are left to the browser:
+    // its HTTP cache already handles them, and the service worker's own CSP
+    // (from the sw.js response headers) forbids connecting to those origins.
 });
 
 /**
