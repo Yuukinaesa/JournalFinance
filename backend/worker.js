@@ -19,7 +19,11 @@ const CONSTANTS = {
     JWT_REFRESH_TOKEN_EXPIRE_SEC: 7776000,  // 90 days (long-lived for UX)
 
     // Password Security
-    PBKDF2_ITERATIONS: 600000,              // OWASP 2023 recommendation for PBKDF2-HMAC-SHA256
+    // OWASP recommends 600,000 iterations for PBKDF2-HMAC-SHA256, but the
+    // Cloudflare Workers WebCrypto implementation rejects anything above
+    // 100,000 ("Pbkdf2 failed: iteration counts above 100000 are not supported"),
+    // so 100,000 is the strongest setting this platform can run.
+    PBKDF2_ITERATIONS: 100000,              // Platform maximum (Workers WebCrypto cap)
     PBKDF2_KEY_LENGTH: 256,                 // 256 bits
     PBKDF2_SALT_LENGTH: 16,                 // 16 bytes (128 bits)
 

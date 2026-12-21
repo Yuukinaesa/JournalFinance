@@ -1,5 +1,9 @@
 export default [
     {
+        // Local Wrangler dev state (generated bundles, local D1) must never break lint.
+        ignores: ['.wrangler/**']
+    },
+    {
         languageOptions: {
             ecmaVersion: 2022,
             sourceType: "module",

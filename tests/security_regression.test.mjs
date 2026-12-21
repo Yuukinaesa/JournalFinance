@@ -1003,7 +1003,7 @@ async function run() {
 
         const stored = env.DB.users.find((u) => u.email === 'weak-pbkdf2@example.com');
         const iterations = parseInt(stored.password_hash.split('$')[1], 10);
-        assert.ok(iterations >= 600000, `weak hash must be upgraded, got ${iterations}`);
+        assert.ok(iterations >= 100000, `weak hash must be upgraded, got ${iterations}`);
 
         // The upgraded hash still authenticates.
         const again = await worker.fetch(req('POST', '/api/auth/login', {
