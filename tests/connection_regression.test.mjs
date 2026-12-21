@@ -420,6 +420,33 @@ async function run() {
         assert.equal(calls, 1, 'a timeout is not a workers.dev block signal');
     });
 
+    await test('CSP-blocked fallback stops retrying and reports the block', async () => {
+        const ctx = createContext('catatan.arfan-hidayat-priyantono.workers.dev');
+        const requests = [];
+        ctx.fetch = async (url) => {
+            requests.push(url);
+            if (url.startsWith('/')) throw new TypeError('Failed to fetch');
+            throw new TypeError("Failed to fetch. Refused to connect because it violates the document's Content Security Policy.");
+        };
+        const fetchWithTimeout = loadAuth(ctx);
+
+        await assert.rejects(() => fetchWithTimeout('/api/entries'));
+        assert.deepEqual(requests, [
+            '/api/entries',
+            'https://catatan.arfan.biz.id/api/entries'
+        ]);
+        assert.equal(vm.runInContext('apiFallbackBlocked', ctx), true);
+        assert.equal(ctx.window.Auth.getEffectiveBaseUrl(), '', 'blocked fallback must not be advertised');
+
+        // Later requests do not attempt the blocked cross-origin URL again.
+        await assert.rejects(() => fetchWithTimeout('/api/health'));
+        assert.deepEqual(requests, [
+            '/api/entries',
+            'https://catatan.arfan.biz.id/api/entries',
+            '/api/health'
+        ]);
+    });
+
     console.log('\n🎉 Connection Regression Suite: all passed');
 }
 

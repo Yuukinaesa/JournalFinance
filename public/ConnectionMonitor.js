@@ -318,7 +318,11 @@ const ConnectionMonitor = {
                     </svg>
                 `;
                 title.innerHTML = '⚠️ Server Tidak Merespons';
-                subtitle.textContent = 'Terjadi masalah saat menghubungi server. Coba lagi dalam beberapa saat.';
+                if (window.location.hostname.endsWith('.workers.dev')) {
+                    subtitle.innerHTML = 'Jaringan Anda memblokir domain lama. Buka <a class="connection-link" href="https://catatan.arfan.biz.id">catatan.arfan.biz.id</a> untuk melanjutkan.';
+                } else {
+                    subtitle.textContent = 'Terjadi masalah saat menghubungi server. Coba lagi dalam beberapa saat.';
+                }
                 retryBtn.style.display = 'flex';
                 break;
 

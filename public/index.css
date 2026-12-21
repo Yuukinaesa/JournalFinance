@@ -1393,6 +1393,12 @@ select option {
     text-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
 }
 
+.connection-link {
+    color: inherit;
+    text-decoration: underline;
+    font-weight: 700;
+}
+
 /* ============ RETRY BUTTON ============ */
 .connection-retry-btn {
     position: relative;

@@ -82,6 +82,13 @@ window.app = {
                 this.showToast(`Jaringan memblokir domain lama. API beralih ke ${url}`);
             });
 
+            // The cached page still enforces an old CSP: the user must open the
+            // new domain manually since this document cannot be changed.
+            window.addEventListener('jf:api-fallback-blocked', (event) => {
+                const url = event && event.detail && event.detail.url ? event.detail.url : 'https://catatan.arfan.biz.id';
+                this.showToast(`Halaman ini memakai kebijakan keamanan lama. Buka ${url}`);
+            });
+
             // Cleanup URL params
             if (window.location.search) {
                 window.history.replaceState({}, document.title, window.location.pathname);

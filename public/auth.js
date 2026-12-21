@@ -25,6 +25,9 @@ const API_CONFIG = {
 };
 
 let apiFallbackActive = readApiFallbackFlag();
+// A cached document can still carry an old meta CSP that does not allow the
+// custom domain. Once that is detected we stop retrying for this page load.
+let apiFallbackBlocked = false;
 
 function readApiFallbackFlag() {
     try {
@@ -51,6 +54,25 @@ function isNetworkFetchFailure(err) {
     const message = typeof err.message === 'string' ? err.message.toLowerCase() : '';
     return err.name === 'TypeError' &&
         (message.includes('fetch') || message.includes('network') || message.includes('load failed'));
+}
+
+function isCspRefusal(err) {
+    if (!err || typeof err.message !== 'string') return false;
+    const message = err.message.toLowerCase();
+    return message.includes('content security policy') || message.includes('refused to connect');
+}
+
+function notifyFallbackBlocked() {
+    console.warn(`Content Security Policy halaman ini memblokir ${API_FALLBACK_URL}. Buka domain tersebut secara langsung.`);
+    try {
+        if (typeof window.dispatchEvent === 'function' && typeof window.CustomEvent === 'function') {
+            window.dispatchEvent(new window.CustomEvent('jf:api-fallback-blocked', {
+                detail: { url: API_FALLBACK_URL }
+            }));
+        }
+    } catch (_e) {
+        // Notifying the UI is best-effort only.
+    }
 }
 
 function activateApiFallback() {
@@ -105,17 +127,27 @@ async function fetchOnce(url, options, timeout, trackConnection) {
 async function fetchWithTimeout(url, options = {}, timeout = API_CONFIG.TIMEOUT, trackConnection = true) {
     const isRelative = typeof url === 'string' && url.startsWith('/');
     // Once the fallback is active, talk to the custom domain directly.
-    const target = (apiFallbackActive && canUseApiFallback() && isRelative) ? API_FALLBACK_URL + url : url;
+    const target = (apiFallbackActive && !apiFallbackBlocked && canUseApiFallback() && isRelative)
+        ? API_FALLBACK_URL + url
+        : url;
 
     try {
         return await fetchOnce(target, options, timeout, trackConnection);
     } catch (err) {
-        if (apiFallbackActive || !canUseApiFallback() || !isRelative || !isNetworkFetchFailure(err)) {
+        if (apiFallbackActive || apiFallbackBlocked || !canUseApiFallback() || !isRelative || !isNetworkFetchFailure(err)) {
             throw err;
         }
         // workers.dev is unreachable on this network: retry on the custom domain.
         activateApiFallback();
-        return await fetchOnce(API_FALLBACK_URL + url, options, timeout, trackConnection);
+        try {
+            return await fetchOnce(API_FALLBACK_URL + url, options, timeout, trackConnection);
+        } catch (retryErr) {
+            if (isCspRefusal(retryErr)) {
+                apiFallbackBlocked = true;
+                notifyFallbackBlocked();
+            }
+            throw retryErr;
+        }
     }
 }
 
@@ -133,7 +165,7 @@ class Auth {
     // Effective base URL, including the automatic custom-domain fallback that
     // kicks in when *.workers.dev is blocked by the user's network.
     static getEffectiveBaseUrl() {
-        return (apiFallbackActive && canUseApiFallback()) ? API_FALLBACK_URL : API_CONFIG.BASE_URL;
+        return (apiFallbackActive && !apiFallbackBlocked && canUseApiFallback()) ? API_FALLBACK_URL : API_CONFIG.BASE_URL;
     }
 
     static getUser() {
