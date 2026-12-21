@@ -359,6 +359,67 @@ async function run() {
         assert.equal(pagesCtx.window.Auth.getBaseUrl(), 'https://catatan.arfan.biz.id');
     });
 
+    await test('workers.dev network failures retry on the custom domain and stay sticky', async () => {
+        const ctx = createContext('catatan.arfan-hidayat-priyantono.workers.dev');
+        const requests = [];
+        ctx.fetch = async (url) => {
+            requests.push(url);
+            if (url.startsWith('/')) throw new TypeError('Failed to fetch');
+            return new Response(JSON.stringify({ success: true }), { status: 200 });
+        };
+        const fetchWithTimeout = loadAuth(ctx);
+
+        const res = await fetchWithTimeout('/api/entries');
+        assert.equal(res.status, 200);
+        assert.deepEqual(requests, [
+            '/api/entries',
+            'https://catatan.arfan.biz.id/api/entries'
+        ]);
+
+        const Auth = ctx.window.Auth;
+        assert.equal(Auth.getBaseUrl(), '', 'static config stays same-origin');
+        assert.equal(Auth.getEffectiveBaseUrl(), 'https://catatan.arfan.biz.id');
+
+        // Subsequent calls go straight to the custom domain (no extra failed attempt).
+        await fetchWithTimeout('/api/health');
+        assert.equal(requests.length, 3);
+        assert.equal(requests[2], 'https://catatan.arfan.biz.id/api/health');
+
+        const monitor = loadMonitor(ctx);
+        assert.equal(monitor.API_URL, 'https://catatan.arfan.biz.id');
+    });
+
+    await test('fallback never applies on the custom domain or GitHub Pages', async () => {
+        for (const hostname of ['catatan.arfan.biz.id', 'yuukinaesa.github.io']) {
+            const ctx = createContext(hostname);
+            const requests = [];
+            ctx.fetch = async (url) => {
+                requests.push(url);
+                throw new TypeError('Failed to fetch');
+            };
+            const fetchWithTimeout = loadAuth(ctx);
+            await assert.rejects(() => fetchWithTimeout('/api/entries'));
+            assert.equal(requests.length, 1, `${hostname} must not retry the fallback`);
+            assert.equal(ctx.window.Auth.getEffectiveBaseUrl(), ctx.window.Auth.getBaseUrl());
+        }
+    });
+
+    await test('workers.dev timeouts do not trigger the domain fallback', async () => {
+        const ctx = createContext('catatan.arfan-hidayat-priyantono.workers.dev');
+        let calls = 0;
+        ctx.fetch = (_url, options) => new Promise((_resolve, reject) => {
+            calls++;
+            options.signal.addEventListener('abort', () => {
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                reject(err);
+            });
+        });
+        const fetchWithTimeout = loadAuth(ctx);
+        await assert.rejects(() => fetchWithTimeout('/api/entries', {}, 25));
+        assert.equal(calls, 1, 'a timeout is not a workers.dev block signal');
+    });
+
     console.log('\n🎉 Connection Regression Suite: all passed');
 }
 

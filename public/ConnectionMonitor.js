@@ -31,7 +31,10 @@ const ConnectionMonitor = {
     // API endpoint for health check - derive from auth.js or fallback
     get API_URL() {
         // Centralized: Use same URL as Auth module to prevent desync
-        if (typeof Auth !== 'undefined' && Auth.getBaseUrl) return Auth.getBaseUrl();
+        if (typeof Auth !== 'undefined') {
+            if (Auth.getEffectiveBaseUrl) return Auth.getEffectiveBaseUrl();
+            if (Auth.getBaseUrl) return Auth.getBaseUrl();
+        }
         return 'https://catatan.arfan.biz.id';
     },
 
@@ -213,11 +216,20 @@ const ConnectionMonitor = {
         const timeoutId = setTimeout(() => controller.abort(), this.healthCheckTimeout);
 
         try {
-            const response = await fetch(`${this.API_URL}/api/health`, {
-                method: 'GET',
-                signal: controller.signal,
-                credentials: 'omit'
-            });
+            const healthUrl = `${this.API_URL}/api/health`;
+            // Reuse auth.js fetchWithTimeout when available so the custom-domain
+            // fallback also applies to health probes (trackConnection=false:
+            // this probe manages connection state itself).
+            const sharedFetch = (typeof window !== 'undefined' && typeof window.fetchWithTimeout === 'function')
+                ? window.fetchWithTimeout
+                : null;
+            const response = sharedFetch
+                ? await sharedFetch(healthUrl, { method: 'GET', credentials: 'omit' }, this.healthCheckTimeout, false)
+                : await fetch(healthUrl, {
+                    method: 'GET',
+                    signal: controller.signal,
+                    credentials: 'omit'
+                });
 
             if (response.ok) {
                 this.recordSuccess();

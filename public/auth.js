@@ -6,6 +6,13 @@
 const WORKER_URL = 'https://catatan.arfan.biz.id';
 const APP_HOSTNAME = window.location.hostname;
 
+// Some networks reset HTTP/2 connections to *.workers.dev while the custom
+// domain keeps working. When the app is served from a workers.dev hostname and
+// same-origin API calls fail at the network level, retry against the custom
+// domain and keep using it for the rest of the session (same login, same data).
+const API_FALLBACK_URL = WORKER_URL;
+const API_FALLBACK_STORAGE_KEY = 'jf_api_fallback';
+
 const API_CONFIG = {
     // Logic Dual Support:
     // 1. Cloudflare / Production (custom domain or workers.dev) -> Relative Path
@@ -17,7 +24,52 @@ const API_CONFIG = {
     TIMEOUT: 30000 // 30 seconds timeout for all requests
 };
 
-async function fetchWithTimeout(url, options = {}, timeout = API_CONFIG.TIMEOUT, trackConnection = true) {
+let apiFallbackActive = readApiFallbackFlag();
+
+function readApiFallbackFlag() {
+    try {
+        return window.sessionStorage.getItem(API_FALLBACK_STORAGE_KEY) === '1';
+    } catch (_e) {
+        return false; // Storage unavailable: fall back to in-memory behavior
+    }
+}
+
+function persistApiFallbackFlag() {
+    try {
+        window.sessionStorage.setItem(API_FALLBACK_STORAGE_KEY, '1');
+    } catch (_e) {
+        // In-memory fallback for this page load is still fine.
+    }
+}
+
+function canUseApiFallback() {
+    return API_CONFIG.BASE_URL === '' && APP_HOSTNAME.endsWith('.workers.dev');
+}
+
+function isNetworkFetchFailure(err) {
+    if (!err || typeof err !== 'object') return false;
+    const message = typeof err.message === 'string' ? err.message.toLowerCase() : '';
+    return err.name === 'TypeError' &&
+        (message.includes('fetch') || message.includes('network') || message.includes('load failed'));
+}
+
+function activateApiFallback() {
+    if (apiFallbackActive) return;
+    apiFallbackActive = true;
+    persistApiFallbackFlag();
+    console.warn(`API tidak terjangkau di ${APP_HOSTNAME}, beralih ke ${API_FALLBACK_URL}`);
+    try {
+        if (typeof window.dispatchEvent === 'function' && typeof window.CustomEvent === 'function') {
+            window.dispatchEvent(new window.CustomEvent('jf:api-fallback', {
+                detail: { url: API_FALLBACK_URL }
+            }));
+        }
+    } catch (_e) {
+        // Notifying the UI is best-effort only.
+    }
+}
+
+async function fetchOnce(url, options, timeout, trackConnection) {
     const controller = new AbortController();
     let timedOut = false;
     const timeoutId = setTimeout(() => {
@@ -50,6 +102,23 @@ async function fetchWithTimeout(url, options = {}, timeout = API_CONFIG.TIMEOUT,
     }
 }
 
+async function fetchWithTimeout(url, options = {}, timeout = API_CONFIG.TIMEOUT, trackConnection = true) {
+    const isRelative = typeof url === 'string' && url.startsWith('/');
+    // Once the fallback is active, talk to the custom domain directly.
+    const target = (apiFallbackActive && canUseApiFallback() && isRelative) ? API_FALLBACK_URL + url : url;
+
+    try {
+        return await fetchOnce(target, options, timeout, trackConnection);
+    } catch (err) {
+        if (apiFallbackActive || !canUseApiFallback() || !isRelative || !isNetworkFetchFailure(err)) {
+            throw err;
+        }
+        // workers.dev is unreachable on this network: retry on the custom domain.
+        activateApiFallback();
+        return await fetchOnce(API_FALLBACK_URL + url, options, timeout, trackConnection);
+    }
+}
+
 class Auth {
     static getToken() {
         return localStorage.getItem('auth_token');
@@ -59,6 +128,12 @@ class Auth {
     // An empty string means same-origin (relative URLs).
     static getBaseUrl() {
         return API_CONFIG.BASE_URL;
+    }
+
+    // Effective base URL, including the automatic custom-domain fallback that
+    // kicks in when *.workers.dev is blocked by the user's network.
+    static getEffectiveBaseUrl() {
+        return (apiFallbackActive && canUseApiFallback()) ? API_FALLBACK_URL : API_CONFIG.BASE_URL;
     }
 
     static getUser() {

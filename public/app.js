@@ -75,6 +75,13 @@ window.app = {
                 return;
             }
 
+            // Network blocked *.workers.dev: inform the user that the API
+            // automatically switched to the custom domain (session stays valid).
+            window.addEventListener('jf:api-fallback', (event) => {
+                const url = event && event.detail && event.detail.url ? event.detail.url : 'https://catatan.arfan.biz.id';
+                this.showToast(`Jaringan memblokir domain lama. API beralih ke ${url}`);
+            });
+
             // Cleanup URL params
             if (window.location.search) {
                 window.history.replaceState({}, document.title, window.location.pathname);
