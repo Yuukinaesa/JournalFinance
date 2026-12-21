@@ -27,10 +27,10 @@ async function handleLogin(e) {
     }
     const btn = e.target.querySelector('button[type="submit"]');
     if (!btn || btn.disabled) return;
-    const originalText = btn.innerHTML;
+    const originalText = btn.textContent;
 
     // Loading State
-    btn.innerHTML = 'Memproses...';
+    btn.textContent = 'Memproses...';
     btn.disabled = true;
     btn.setAttribute('aria-busy', 'true');
     btn.style.opacity = '0.7';
@@ -40,7 +40,7 @@ async function handleLogin(e) {
 
         // Success
         btn.removeAttribute('aria-busy');
-        btn.innerHTML = 'Berhasil!';
+        btn.textContent = 'Berhasil!';
         btn.style.background = '#10b981';
 
         setTimeout(() => {
@@ -58,7 +58,7 @@ async function handleLogin(e) {
 
         // Reset Button
         btn.removeAttribute('aria-busy');
-        btn.innerHTML = originalText;
+        btn.textContent = originalText;
         btn.disabled = false;
         btn.style.opacity = '1';
         btn.style.background = ''; // Reset to gradient from CSS

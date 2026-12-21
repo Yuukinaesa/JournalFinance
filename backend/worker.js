@@ -337,11 +337,25 @@ export default {
                         const newHash = await this.sha256Hex(newRefreshToken);
                         const newExpiresAt = nowSec + CONSTANTS.JWT_REFRESH_TOKEN_EXPIRE_SEC;
 
-                        // Atomically consume the old token (conditional update prevents concurrent reuse).
+                        // Atomically consume the old token and store the replacement in a
+                        // single D1 transaction. The guarded INSERT only writes when the old
+                        // row was consumed by this exact rotation, so a transient INSERT
+                        // failure rolls the rotation back instead of locking the user out.
                         if (oldJti) {
-                            const consumed = await env.DB.prepare(
-                                'UPDATE refresh_tokens SET revoked = 1, replaced_by = ? WHERE jti = ? AND revoked = 0'
-                            ).bind(newJti, oldJti).run();
+                            const rotateResults = await env.DB.batch([
+                                env.DB.prepare(
+                                    'UPDATE refresh_tokens SET revoked = 1, replaced_by = ? WHERE jti = ? AND revoked = 0'
+                                ).bind(newJti, oldJti),
+                                env.DB.prepare(`
+                                    INSERT INTO refresh_tokens (jti, user_id, token_hash, expires_at, revoked)
+                                    SELECT ?, ?, ?, ?, 0
+                                    WHERE EXISTS (
+                                        SELECT 1 FROM refresh_tokens
+                                        WHERE jti = ? AND revoked = 1 AND replaced_by = ?
+                                    )
+                                `).bind(newJti, user.id, newHash, newExpiresAt, oldJti, newJti)
+                            ]);
+                            const consumed = rotateResults && rotateResults[0];
                             if (!consumed || !consumed.meta || consumed.meta.changes !== 1) {
                                 await env.DB.batch([
                                     env.DB.prepare('UPDATE users SET token_version = IFNULL(token_version, 1) + 1 WHERE id = ?').bind(user.id),
@@ -358,11 +372,11 @@ export default {
                                     headers: corsHeaders
                                 });
                             }
+                        } else {
+                            await env.DB.prepare(
+                                'INSERT INTO refresh_tokens (jti, user_id, token_hash, expires_at, revoked) VALUES (?, ?, ?, ?, 0)'
+                            ).bind(newJti, user.id, newHash, newExpiresAt).run();
                         }
-
-                        await env.DB.prepare(
-                            'INSERT INTO refresh_tokens (jti, user_id, token_hash, expires_at, revoked) VALUES (?, ?, ?, ?, 0)'
-                        ).bind(newJti, user.id, newHash, newExpiresAt).run();
                         await this.cleanupExpiredRefreshTokens(env, nowSec);
 
                         console.log(JSON.stringify({ event: 'AUTH_REFRESH_SUCCESS', userId: user.id, email: this.maskEmail(user.email), timestamp: Date.now() }));
@@ -373,6 +387,76 @@ export default {
                             refreshToken: newRefreshToken, // SECURITY: Rotate refresh token
                             expiresIn: CONSTANTS.JWT_ACCESS_TOKEN_EXPIRE_SEC
                         }), { headers: corsHeaders });
+                }
+
+                // SINGLE-SESSION LOGOUT - Revoke only the presented refresh token
+                if (path === '/api/auth/logout' && method === 'POST') {
+                    let body;
+                    try {
+                        body = await request.json();
+                    } catch {
+                        return new Response(JSON.stringify({ error: 'Malformed JSON payload' }), {
+                            status: 400,
+                            headers: corsHeaders
+                        });
+                    }
+                    const refreshToken = body && typeof body === 'object' && !Array.isArray(body) ? body.refreshToken : null;
+                    if (typeof refreshToken !== 'string' || !refreshToken) {
+                        return new Response(JSON.stringify({ error: 'Refresh token required' }), {
+                            status: 400,
+                            headers: corsHeaders
+                        });
+                    }
+                    if (!env.JWT_SECRET) {
+                        console.error(JSON.stringify({ event: 'AUTH_LOGOUT_FAILED', reason: 'Server configuration error', timestamp: Date.now() }));
+                        return new Response(JSON.stringify({ error: 'Server configuration error' }), {
+                            status: 500,
+                            headers: corsHeaders
+                        });
+                    }
+
+                    let payload = null;
+                    try {
+                        payload = await this.verifyToken(refreshToken, env.JWT_SECRET);
+                    } catch {
+                        payload = null;
+                    }
+
+                    // Idempotent logout: invalid/expired tokens are already unusable.
+                    if (!payload || typeof payload !== 'object' || payload.type !== 'refresh' ||
+                        payload.id === undefined || payload.id === null) {
+                        return new Response(JSON.stringify({ success: true }), { headers: corsHeaders });
+                    }
+
+                    const logoutJti = typeof payload.jti === 'string' && payload.jti ? payload.jti : null;
+                    if (logoutJti) {
+                        const stored = await env.DB.prepare(
+                            'SELECT jti, user_id, token_hash FROM refresh_tokens WHERE jti = ?'
+                        ).bind(logoutJti).first();
+                        if (stored && stored.user_id === payload.id) {
+                            const presentedHash = await this.sha256Hex(refreshToken);
+                            if (this.constantTimeCompare(stored.token_hash, presentedHash)) {
+                                await env.DB.prepare(
+                                    'UPDATE refresh_tokens SET revoked = 1 WHERE jti = ? AND revoked = 0'
+                                ).bind(logoutJti).run();
+                            }
+                        }
+                    } else {
+                        // Legacy tokens have no tracked row; invalidate this account's tokens once.
+                        const user = await env.DB.prepare(
+                            'SELECT id, token_version FROM users WHERE id = ?'
+                        ).bind(payload.id).first();
+                        const currentVersion = user ? (user.token_version || 1) : null;
+                        if (user && payload.v === currentVersion) {
+                            await env.DB.batch([
+                                env.DB.prepare('UPDATE users SET token_version = IFNULL(token_version, 1) + 1 WHERE id = ?').bind(user.id),
+                                env.DB.prepare('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0').bind(user.id)
+                            ]);
+                        }
+                    }
+
+                    console.log(JSON.stringify({ event: 'AUTH_LOGOUT_SUCCESS', userId: payload.id, timestamp: Date.now() }));
+                    return new Response(JSON.stringify({ success: true }), { headers: corsHeaders });
                 }
 
                 if (path === '/api/auth/logout-all' && method === 'POST') {
@@ -1053,34 +1137,40 @@ export default {
         }
         const secret = env.JWT_SECRET;
 
+        let payload;
         try {
-            const payload = await this.verifyToken(token, secret);
+            payload = await this.verifyToken(token, secret);
+        } catch {
+            return null;
+        }
 
-            // SECURITY: Reject refresh tokens used as bearer tokens
-            // Only access tokens should be used for API authentication
-            if (payload.type && payload.type !== 'access') return null;
+        // SECURITY: Reject refresh tokens used as bearer tokens
+        // Only access tokens should be used for API authentication
+        if (payload.type && payload.type !== 'access') return null;
+        if (payload.id === undefined || payload.id === null) return null;
 
-            // Check Token Version against DB
-            // Only select needed columns to prevent password hash leakage
-            const user = await env.DB.prepare('SELECT id, email, username, token_version, preferences FROM users WHERE id = ?').bind(payload.id).first();
-            if (!user) return null;
+        // Check Token Version against DB
+        // Only select needed columns to prevent password hash leakage.
+        // DB/infrastructure errors bubble up as 500 (never 401) so a transient
+        // database outage does not make clients discard valid sessions.
+        const user = await env.DB.prepare('SELECT id, email, username, token_version, preferences FROM users WHERE id = ?').bind(payload.id).first();
+        if (!user) return null;
 
-            const currentVersion = user.token_version || 1;
-            // Backward compatibility: If payload has no version ('v'), accept if DB is 1 or null.
-            // But if DB > 1, reject legacy tokens.
+        const currentVersion = user.token_version || 1;
+        // Backward compatibility: If payload has no version ('v'), accept if DB is 1 or null.
+        // But if DB > 1, reject legacy tokens.
 
-            // Strict check: if payload has version, it must match.
-            // If payload has NO version (old token), it is valid ONLY if DB version is default (1 or null)
-            if (payload.v !== undefined && payload.v !== null) {
-                if (payload.v !== currentVersion) return null; // Invalidated
-            } else {
-                // Legacy token. If user has logged out all (version > 1), this should fail.
-                // Assuming starting version is 1.
-                if (currentVersion > 1) return null;
-            }
+        // Strict check: if payload has version, it must match.
+        // If payload has NO version (old token), it is valid ONLY if DB version is default (1 or null)
+        if (payload.v !== undefined && payload.v !== null) {
+            if (payload.v !== currentVersion) return null; // Invalidated
+        } else {
+            // Legacy token. If user has logged out all (version > 1), this should fail.
+            // Assuming starting version is 1.
+            if (currentVersion > 1) return null;
+        }
 
-            return user;
-        } catch { return null; }
+        return user;
     },
 
     /**
@@ -1347,13 +1437,7 @@ export default {
 
 
     /**
-     * SIGN JWT TOKEN
-     * @param {Object} payload - Data to include in token
-     * @param {string} secret - Secret key for signing
-     * @param {string} tokenType - 'access' or 'refresh'
-     * 
-     * Access tokens: 90 days (7776000 seconds)
-     * Refresh tokens: 90 days (7776000 seconds)
+     * Safely parse a stored preferences JSON string into a plain object.
      */
     parsePreferencesObject(raw, fallback = null) {
         if (!raw || typeof raw !== 'string') return fallback;
@@ -1383,6 +1467,15 @@ export default {
         return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
     },
 
+    /**
+     * SIGN JWT TOKEN
+     * @param {Object} payload - Data to include in token
+     * @param {string} secret - Secret key for signing
+     * @param {string} tokenType - 'access' or 'refresh'
+     *
+     * Access tokens: 15 minutes (900 seconds)
+     * Refresh tokens: 90 days (7776000 seconds)
+     */
     async signToken(payload, secret, tokenType = 'access') {
         const header = this.base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
 

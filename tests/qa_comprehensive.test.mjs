@@ -28,11 +28,23 @@ class MockD1Database {
     }
 
     async batch(stmts) {
-        let results = [];
-        for (const stmt of stmts) {
-            results.push(await stmt.run());
+        const snapshot = {
+            users: this.users.map(u => ({ ...u })),
+            entries: this.entries.map(e => ({ ...e })),
+            refreshTokens: this.refreshTokens.map(t => ({ ...t })),
+            lastId: this.lastId
+        };
+        const results = [];
+        try {
+            for (const stmt of stmts) results.push(await stmt.run());
+            return results;
+        } catch (err) {
+            this.users = snapshot.users;
+            this.entries = snapshot.entries;
+            this.refreshTokens = snapshot.refreshTokens;
+            this.lastId = snapshot.lastId;
+            throw err;
         }
-        return results;
     }
 
     _execute(sql, bindings, mode) {
@@ -95,6 +107,15 @@ class MockD1Database {
         }
 
         if (lowerSql.startsWith('insert into refresh_tokens')) {
+            if (lowerSql.includes('where exists')) {
+                const [jti, user_id, token_hash, expires_at, checkJti, checkReplacedBy] = bindings;
+                const consumed = this.refreshTokens.find(t =>
+                    t.jti === checkJti && t.revoked === 1 && t.replaced_by === checkReplacedBy
+                );
+                if (!consumed) return { meta: { changes: 0 } };
+                this.refreshTokens.push({ jti, user_id, token_hash, expires_at, revoked: 0, replaced_by: null });
+                return { meta: { changes: 1 } };
+            }
             const [jti, user_id, token_hash, expires_at] = bindings;
             this.refreshTokens.push({ jti, user_id, token_hash, expires_at, revoked: 0, replaced_by: null });
             return { meta: { changes: 1 } };
@@ -107,11 +128,16 @@ class MockD1Database {
 
         if (lowerSql.startsWith('update refresh_tokens')) {
             if (lowerSql.includes('where jti =')) {
-                const [newJti, oldJti] = bindings;
-                const row = this.refreshTokens.find(t => t.jti === oldJti && !t.revoked);
+                let row;
+                if (lowerSql.includes('replaced_by = ?')) {
+                    const [newJti, oldJti] = bindings;
+                    row = this.refreshTokens.find(t => t.jti === oldJti && !t.revoked);
+                    if (row) row.replaced_by = newJti;
+                } else {
+                    row = this.refreshTokens.find(t => t.jti === bindings[0] && !t.revoked);
+                }
                 if (!row) return { meta: { changes: 0 } };
                 row.revoked = 1;
-                row.replaced_by = newJti;
                 return { meta: { changes: 1 } };
             }
             if (lowerSql.includes('where user_id =')) {

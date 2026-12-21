@@ -16,9 +16,26 @@ class MockD1Database {
         return new MockStatement(this, query);
     }
     async batch(stmts) {
+        // D1 batches are transactional; mirror rollback-on-error for regression tests.
+        const snapshot = {
+            users: this.users.map(u => ({ ...u })),
+            entries: this.entries.map(e => ({ ...e })),
+            refreshTokens: this.refreshTokens.map(t => ({ ...t })),
+            lastId: this.lastId,
+            clock: this.clock
+        };
         const results = [];
-        for (const stmt of stmts) results.push(await stmt.run());
-        return results;
+        try {
+            for (const stmt of stmts) results.push(await stmt.run());
+            return results;
+        } catch (err) {
+            this.users = snapshot.users;
+            this.entries = snapshot.entries;
+            this.refreshTokens = snapshot.refreshTokens;
+            this.lastId = snapshot.lastId;
+            this.clock = snapshot.clock;
+            throw err;
+        }
     }
     _execute(sql, bindings, mode) {
         const lowerSql = sql.toLowerCase().trim().replace(/\s+/g, ' ');
@@ -73,6 +90,15 @@ class MockD1Database {
         }
 
         if (lowerSql.startsWith('insert into refresh_tokens')) {
+            if (lowerSql.includes('where exists')) {
+                const [jti, user_id, token_hash, expires_at, checkJti, checkReplacedBy] = bindings;
+                const consumed = this.refreshTokens.find(t =>
+                    t.jti === checkJti && t.revoked === 1 && t.replaced_by === checkReplacedBy
+                );
+                if (!consumed) return { meta: { changes: 0 } };
+                this.refreshTokens.push({ jti, user_id, token_hash, expires_at, revoked: 0, replaced_by: null });
+                return { meta: { changes: 1 } };
+            }
             const [jti, user_id, token_hash, expires_at] = bindings;
             this.refreshTokens.push({ jti, user_id, token_hash, expires_at, revoked: 0, replaced_by: null });
             return { meta: { changes: 1 } };
@@ -85,11 +111,16 @@ class MockD1Database {
 
         if (lowerSql.startsWith('update refresh_tokens')) {
             if (lowerSql.includes('where jti =')) {
-                const [newJti, oldJti] = bindings;
-                const row = this.refreshTokens.find(t => t.jti === oldJti && !t.revoked);
+                let row;
+                if (lowerSql.includes('replaced_by = ?')) {
+                    const [newJti, oldJti] = bindings;
+                    row = this.refreshTokens.find(t => t.jti === oldJti && !t.revoked);
+                    if (row) row.replaced_by = newJti;
+                } else {
+                    row = this.refreshTokens.find(t => t.jti === bindings[0] && !t.revoked);
+                }
                 if (!row) return { meta: { changes: 0 } };
                 row.revoked = 1;
-                row.replaced_by = newJti;
                 return { meta: { changes: 1 } };
             }
             if (lowerSql.includes('where user_id =')) {
@@ -795,6 +826,132 @@ async function run() {
         assert.equal(res.status, 500);
         const text = await res.text();
         assert.ok(!text.includes('secret-internal-detail'));
+    });
+
+    await test('Refresh rotation is atomic when storing the replacement fails', async () => {
+        const env = makeEnv();
+        const { refreshToken } = await registerAndLogin(env, 'atomic@example.com', 'atomicuser');
+        const originalExecute = env.DB._execute.bind(env.DB);
+        env.DB._execute = (sql, bindings, mode) => {
+            if (sql.toLowerCase().includes('insert into refresh_tokens')) throw new Error('D1 write failed');
+            return originalExecute(sql, bindings, mode);
+        };
+        const originalError = console.error;
+        console.error = () => {};
+        const failed = await worker.fetch(req('POST', '/api/auth/refresh', { refreshToken }), env, ctx);
+        env.DB._execute = originalExecute;
+        console.error = originalError;
+
+        assert.equal(failed.status, 500);
+        // Rotation must have rolled back: old token still active, version unchanged.
+        assert.equal(env.DB.refreshTokens.filter(t => !t.revoked).length, 1);
+        assert.equal(env.DB.users.find(u => u.email === 'atomic@example.com').token_version, 1);
+
+        const retry = await worker.fetch(req('POST', '/api/auth/refresh', { refreshToken }), env, ctx);
+        assert.equal(retry.status, 200);
+        const rotated = await retry.json();
+        assert.ok(rotated.refreshToken && rotated.refreshToken !== refreshToken);
+    });
+
+    await test('Auth verification DB outage returns 500 instead of 401', async () => {
+        const env = makeEnv();
+        const { token } = await registerAndLogin(env, 'authdb@example.com', 'authdbuser');
+        const originalExecute = env.DB._execute.bind(env.DB);
+        env.DB._execute = (sql, bindings, mode) => {
+            if (sql.toLowerCase().includes('from users')) throw new Error('D1 unavailable');
+            return originalExecute(sql, bindings, mode);
+        };
+        const originalError = console.error;
+        console.error = () => {};
+        const res = await worker.fetch(req('GET', '/api/entries', null, {
+            Authorization: `Bearer ${token}`
+        }), env, ctx);
+        env.DB._execute = originalExecute;
+        console.error = originalError;
+
+        assert.equal(res.status, 500);
+        assert.equal((await res.json()).error, 'Internal Server Error');
+
+        // Invalid bearer token remains a 401 without hitting the DB.
+        const invalid = await worker.fetch(req('GET', '/api/entries', null, {
+            Authorization: 'Bearer not.a.token'
+        }), env, ctx);
+        assert.equal(invalid.status, 401);
+    });
+
+    await test('Single-session logout revokes only the current refresh token', async () => {
+        const env = makeEnv();
+        const sessionA = await registerAndLogin(env, 'logout@example.com', 'logoutuser');
+        const loginB = await worker.fetch(req('POST', '/api/auth/login', {
+            email: 'logout@example.com',
+            password: 'StrongPass123'
+        }), env, ctx);
+        assert.equal(loginB.status, 200);
+        const sessionB = await loginB.json();
+
+        const badJson = await worker.fetch(req('POST', '/api/auth/logout', '{bad json'), env, ctx);
+        assert.equal(badJson.status, 400);
+        assert.equal((await badJson.json()).error, 'Malformed JSON payload');
+        const missing = await worker.fetch(req('POST', '/api/auth/logout', {}), env, ctx);
+        assert.equal(missing.status, 400);
+
+        // Invalid tokens are a no-op (idempotent logout) and must not affect sessions.
+        const garbage = await worker.fetch(req('POST', '/api/auth/logout', { refreshToken: 'not.a.token' }), env, ctx);
+        assert.equal(garbage.status, 200);
+        assert.deepEqual(await garbage.json(), { success: true });
+
+        const logoutA = await worker.fetch(req('POST', '/api/auth/logout', { refreshToken: sessionA.refreshToken }), env, ctx);
+        assert.equal(logoutA.status, 200);
+
+        // Logging out an already-revoked token is idempotent (no reuse-family wipe).
+        const logoutAgain = await worker.fetch(req('POST', '/api/auth/logout', { refreshToken: sessionA.refreshToken }), env, ctx);
+        assert.equal(logoutAgain.status, 200);
+        assert.equal(env.DB.users.find(u => u.email === 'logout@example.com').token_version, 1);
+
+        // Session B is a separate login and must still rotate normally.
+        const refreshB = await worker.fetch(req('POST', '/api/auth/refresh', { refreshToken: sessionB.refreshToken }), env, ctx);
+        assert.equal(refreshB.status, 200);
+        assert.ok((await refreshB.json()).refreshToken);
+
+        // The logged-out token itself is rejected (reuse detection then kills the family).
+        const refreshA = await worker.fetch(req('POST', '/api/auth/refresh', { refreshToken: sessionA.refreshToken }), env, ctx);
+        assert.equal(refreshA.status, 401);
+    });
+
+    await test('Legacy refresh token logout invalidates untracked tokens', async () => {
+        const env = makeEnv();
+        const { userId, token } = await registerAndLogin(env, 'legacylogout@example.com', 'legacylogout');
+        const legacyRefresh = await worker.signToken({
+            id: userId, email: 'legacylogout@example.com', username: 'legacylogout', v: 1
+        }, env.JWT_SECRET, 'refresh');
+
+        const logout = await worker.fetch(req('POST', '/api/auth/logout', { refreshToken: legacyRefresh }), env, ctx);
+        assert.equal(logout.status, 200);
+        assert.equal(env.DB.users.find(u => u.id === userId).token_version, 2);
+        assert.equal(env.DB.refreshTokens.filter(t => !t.revoked).length, 0);
+
+        const after = await worker.fetch(req('GET', '/api/entries', null, {
+            Authorization: `Bearer ${token}`
+        }), env, ctx);
+        assert.equal(after.status, 401);
+    });
+
+    await test('Logout database failure returns 500', async () => {
+        const env = makeEnv();
+        const { refreshToken } = await registerAndLogin(env, 'logoutdb@example.com', 'logoutdbuser');
+        const originalExecute = env.DB._execute.bind(env.DB);
+        env.DB._execute = (sql, bindings, mode) => {
+            if (sql.toLowerCase().includes('refresh_tokens')) throw new Error('D1 unavailable');
+            return originalExecute(sql, bindings, mode);
+        };
+        const originalError = console.error;
+        console.error = () => {};
+        const res = await worker.fetch(req('POST', '/api/auth/logout', { refreshToken }), env, ctx);
+        env.DB._execute = originalExecute;
+        console.error = originalError;
+
+        assert.equal(res.status, 500);
+        assert.equal((await res.json()).error, 'Internal Server Error');
     });
 
     console.log('\n🎉 Security Regression Suite: all passed');

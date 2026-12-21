@@ -41,10 +41,10 @@ async function handleRegister(e) {
 
     const btn = e.target.querySelector('button[type="submit"]');
     if (!btn || btn.disabled) return;
-    const originalText = btn.innerHTML;
+    const originalText = btn.textContent;
 
     // Loading
-    btn.innerHTML = 'Mendaftarkan...';
+    btn.textContent = 'Mendaftarkan...';
     btn.disabled = true;
     btn.setAttribute('aria-busy', 'true');
     btn.style.opacity = '0.7';
@@ -68,7 +68,7 @@ async function handleRegister(e) {
         }
 
         btn.removeAttribute('aria-busy');
-        btn.innerHTML = originalText;
+        btn.textContent = originalText;
         btn.disabled = false;
         btn.style.opacity = '1';
     }

@@ -826,6 +826,12 @@ window.app = {
         });
     },
 
+    buildEntriesFingerprint(entries) {
+        return (Array.isArray(entries) ? entries : []).map(e =>
+            `${e.id}|${e.title}|${e.date}|${e.type}|${Number(e.amount) || 0}|${e.reason || ''}|${!!e.highlight}|${!!e.pinned}|${!!e.hasImage}|${e.timestamp || 0}`
+        ).sort().join(';;');
+    },
+
     async performSync() {
         if (this.isSyncing) return;
         if (this.isSaving) return; // Don't sync while a save operation is in progress
@@ -923,14 +929,8 @@ window.app = {
             let contentChanged = false;
             if (!countChanged && !hasDeleted) {
                 // Build fast fingerprint from cloud data to compare with current runtime
-                const cloudFingerprint = cloudEntries.map(e =>
-                    `${e.id}|${e.title}|${e.date}|${e.type}|${e.reason || ''}|${!!e.highlight}|${!!e.pinned}|${!!e.hasImage}|${e.timestamp || 0}`
-                ).sort().join(';;');
-
-                const localFingerprint = this.data.map(e =>
-                    `${e.id}|${e.title}|${e.date}|${e.type}|${e.reason || ''}|${!!e.highlight}|${!!e.pinned}|${!!e.hasImage}|${e.timestamp || 0}`
-                ).sort().join(';;');
-
+                const cloudFingerprint = this.buildEntriesFingerprint(cloudEntries);
+                const localFingerprint = this.buildEntriesFingerprint(this.data);
                 contentChanged = cloudFingerprint !== localFingerprint;
             }
 
@@ -1377,8 +1377,13 @@ window.app = {
 
         const file = input.files[0];
         if (file) {
-            if (file.type && !file.type.startsWith('image/')) {
+            if (!file.type || !file.type.startsWith('image/')) {
                 this.showToast('⚠️ Hanya file gambar yang didukung');
+                input.value = '';
+                return;
+            }
+            if (file.size > 10 * 1024 * 1024) {
+                this.showToast('⚠️ Ukuran file terlalu besar (>10MB)');
                 input.value = '';
                 return;
             }
@@ -1389,7 +1394,11 @@ window.app = {
                 img.src = e.target.result;
                 document.getElementById('uploadPlaceholder').style.display = 'none';
                 document.getElementById('previewContainer').style.display = 'block';
-            }
+            };
+            reader.onerror = () => {
+                this.showToast('⚠️ Gagal membaca file gambar');
+                input.value = '';
+            };
             reader.readAsDataURL(file);
         }
     },
@@ -1735,14 +1744,22 @@ window.app = {
         this._closeManagedModal('logoutModal');
     },
 
-    confirmLogout() {
+    async confirmLogout() {
+        if (this._loggingOut) return;
+        this._loggingOut = true;
+        const confirmBtn = document.getElementById('btnConfirmLogout');
+        if (confirmBtn) {
+            confirmBtn.disabled = true;
+            confirmBtn.setAttribute('aria-busy', 'true');
+        }
         try {
             // Clear sync interval to prevent background errors after logout
             if (this.syncIntervalId) {
                 clearInterval(this.syncIntervalId);
                 this.syncIntervalId = null;
             }
-            Auth.logout();
+            // Local session clears immediately; server revocation is best-effort.
+            await Auth.logoutSession();
             window.location.replace('login.html');
         } catch (e) {
             console.error('Logout error:', e);
@@ -1751,6 +1768,8 @@ window.app = {
             localStorage.removeItem('auth_refresh_token');
             localStorage.removeItem('auth_user');
             window.location.replace('login.html');
+        } finally {
+            this._loggingOut = false;
         }
     },
 

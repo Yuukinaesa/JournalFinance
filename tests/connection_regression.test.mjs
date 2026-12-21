@@ -20,6 +20,8 @@ function createContext() {
         clearInterval,
         TextEncoder,
         TextDecoder,
+        atob,
+        btoa,
         AbortController,
         Uint8Array,
         Promise,
@@ -67,6 +69,15 @@ function loadAuth(ctx) {
     const code = fs.readFileSync(path.join(PUBLIC_DIR, 'auth.js'), 'utf8');
     vm.runInContext(code, ctx, { filename: 'auth.js' });
     return vm.runInContext('fetchWithTimeout', ctx);
+}
+
+function makeAccessToken(expiresInSeconds = 3600) {
+    const header = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).replace(/=+$/, '');
+    const payload = btoa(JSON.stringify({
+        id: 1,
+        exp: Math.floor(Date.now() / 1000) + expiresInSeconds
+    })).replace(/=+$/, '');
+    return `${header}.${payload}.sig`;
 }
 
 function loadMonitor(ctx) {
@@ -159,6 +170,166 @@ async function run() {
         const timeoutErr = new Error('Network timeout (30s exceeded)');
         assert.equal(monitor.isNetworkError(timeoutErr), true);
         assert.equal(monitor.isNetworkError(new TypeError('Failed to fetch')), true);
+    });
+
+    await test('refreshSession uses Web Locks and reuses token refreshed by another tab', async () => {
+        const ctx = createContext();
+        let lockName = null;
+        const freshToken = makeAccessToken(3600);
+        ctx.navigator.locks = {
+            request: async (name, cb) => {
+                lockName = name;
+                // Simulate another tab finishing its refresh while we waited.
+                ctx.localStorage.setItem('auth_token', freshToken);
+                return cb();
+            }
+        };
+        ctx.localStorage.setItem('auth_token', makeAccessToken(-60));
+        ctx.localStorage.setItem('auth_refresh_token', 'refresh-token-old');
+        let fetchCalls = 0;
+        ctx.fetch = async () => {
+            fetchCalls++;
+            return new Response(JSON.stringify({ success: true }), { status: 200 });
+        };
+        loadAuth(ctx);
+        const Auth = ctx.window.Auth;
+        const token = await Auth.refreshSession();
+        assert.equal(lockName, 'journal-finance-auth-refresh');
+        assert.equal(token, freshToken);
+        assert.equal(fetchCalls, 0, 'fresh token from another tab must not trigger a second rotation');
+    });
+
+    await test('refreshSession rotates token inside Web Lock and stores new pair', async () => {
+        const ctx = createContext();
+        let lockCalls = 0;
+        ctx.navigator.locks = {
+            request: async (_name, cb) => {
+                lockCalls++;
+                return cb();
+            }
+        };
+        const oldAccess = makeAccessToken(-60);
+        const newAccess = makeAccessToken(3600);
+        ctx.localStorage.setItem('auth_token', oldAccess);
+        ctx.localStorage.setItem('auth_refresh_token', 'old-refresh');
+        const requests = [];
+        ctx.fetch = async (url, options) => {
+            requests.push({ url, options });
+            return new Response(JSON.stringify({ token: newAccess, refreshToken: 'new-refresh' }), { status: 200 });
+        };
+        loadAuth(ctx);
+        const Auth = ctx.window.Auth;
+        const token = await Auth.refreshSession();
+        assert.equal(lockCalls, 1);
+        assert.equal(token, newAccess);
+        assert.equal(ctx.localStorage.getItem('auth_token'), newAccess);
+        assert.equal(ctx.localStorage.getItem('auth_refresh_token'), 'new-refresh');
+        assert.equal(requests.length, 1);
+        assert.match(requests[0].url, /\/api\/auth\/refresh$/);
+        assert.deepEqual(JSON.parse(requests[0].options.body), { refreshToken: 'old-refresh' });
+    });
+
+    await test('refreshSession falls back to direct refresh when lock acquisition fails', async () => {
+        const ctx = createContext();
+        ctx.navigator.locks = {
+            request: async () => { throw new Error('Lock API unavailable'); }
+        };
+        const newAccess = makeAccessToken(3600);
+        ctx.localStorage.setItem('auth_token', makeAccessToken(-60));
+        ctx.localStorage.setItem('auth_refresh_token', 'old-refresh');
+        let fetchCalls = 0;
+        ctx.fetch = async () => {
+            fetchCalls++;
+            return new Response(JSON.stringify({ token: newAccess, refreshToken: 'new-refresh' }), { status: 200 });
+        };
+        loadAuth(ctx);
+        const Auth = ctx.window.Auth;
+        const token = await Auth.refreshSession();
+        assert.equal(fetchCalls, 1);
+        assert.equal(token, newAccess);
+        assert.equal(ctx.localStorage.getItem('auth_refresh_token'), 'new-refresh');
+    });
+
+    await test('logoutSession clears local session and revokes refresh token server-side', async () => {
+        const ctx = createContext();
+        ctx.localStorage.setItem('auth_token', makeAccessToken(3600));
+        ctx.localStorage.setItem('auth_refresh_token', 'refresh-to-revoke');
+        ctx.localStorage.setItem('auth_user', JSON.stringify({ id: 1, email: 'a@b.com' }));
+        const requests = [];
+        ctx.fetch = async (url, options) => {
+            requests.push({ url, options });
+            return new Response(JSON.stringify({ success: true }), { status: 200 });
+        };
+        loadAuth(ctx);
+        const Auth = ctx.window.Auth;
+        await Auth.logoutSession();
+        assert.equal(ctx.localStorage.getItem('auth_token'), null);
+        assert.equal(ctx.localStorage.getItem('auth_refresh_token'), null);
+        assert.equal(ctx.localStorage.getItem('auth_user'), null);
+        assert.equal(requests.length, 1);
+        assert.match(requests[0].url, /\/api\/auth\/logout$/);
+        assert.equal(requests[0].options.method, 'POST');
+        assert.equal(requests[0].options.keepalive, true);
+        assert.deepEqual(JSON.parse(requests[0].options.body), { refreshToken: 'refresh-to-revoke' });
+
+        // Network failure must not prevent local logout.
+        ctx.localStorage.setItem('auth_refresh_token', 'refresh-offline');
+        ctx.fetch = async () => { throw new TypeError('Failed to fetch'); };
+        const originalWarn = console.warn;
+        console.warn = () => {};
+        try {
+            await Auth.logoutSession();
+        } finally {
+            console.warn = originalWarn;
+        }
+        assert.equal(ctx.localStorage.getItem('auth_refresh_token'), null);
+    });
+
+    await test('fetchEntries expires session instead of returning empty cloud list when unauthenticated', async () => {
+        const ctx = createContext();
+        const redirects = [];
+        ctx.window.location.replace = (path) => redirects.push(path);
+        let fetchCalls = 0;
+        ctx.fetch = async () => {
+            fetchCalls++;
+            return new Response('[]', { status: 200 });
+        };
+        loadAuth(ctx);
+        const Auth = ctx.window.Auth;
+        await assert.rejects(
+            () => Auth.fetchEntries(),
+            (err) => err && err.isAuthError === true && /Session expired/.test(err.message)
+        );
+        assert.equal(fetchCalls, 0);
+        assert.deepEqual(redirects, ['login.html']);
+    });
+
+    await test('fetchPreferences expires session on 401 while keeping other failures non-fatal', async () => {
+        const ctx = createContext();
+        const redirects = [];
+        ctx.window.location.replace = (path) => redirects.push(path);
+        ctx.localStorage.setItem('auth_token', makeAccessToken(3600));
+        ctx.localStorage.setItem('auth_refresh_token', 'r');
+        ctx.fetch = async () => new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+        loadAuth(ctx);
+        const Auth = ctx.window.Auth;
+        await assert.rejects(
+            () => Auth.fetchPreferences(),
+            (err) => err && err.isAuthError === true
+        );
+        assert.deepEqual(redirects, ['login.html']);
+
+        // Non-auth failures still return null (non-fatal background sync)
+        ctx.localStorage.setItem('auth_token', makeAccessToken(3600));
+        ctx.localStorage.setItem('auth_refresh_token', 'r');
+        ctx.fetch = async () => new Response(JSON.stringify({ error: 'boom' }), { status: 500 });
+        const originalWarn = console.warn;
+        console.warn = () => {};
+        try {
+            assert.equal(await Auth.fetchPreferences(), null);
+        } finally {
+            console.warn = originalWarn;
+        }
     });
 
     console.log('\n🎉 Connection Regression Suite: all passed');

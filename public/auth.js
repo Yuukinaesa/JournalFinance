@@ -185,6 +185,27 @@ class Auth {
     }
 
     /**
+     * Clear the local session immediately, then best-effort revoke the current
+     * refresh token server-side so a copied token cannot be replayed after logout.
+     */
+    static async logoutSession() {
+        const refreshToken = this.getRefreshToken();
+        this.logout();
+        if (!refreshToken) return;
+        try {
+            await fetchWithTimeout(`${API_CONFIG.BASE_URL}/api/auth/logout`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ refreshToken }),
+                keepalive: true
+            }, 4000, false);
+        } catch (e) {
+            // Local logout already succeeded; a server outage must not block it.
+            console.warn('Server logout revocation failed:', e && e.message ? e.message : e);
+        }
+    }
+
+    /**
      * Invalidate local session, redirect to login, and return a tagged error.
      * Callers must NOT continue with destructive cache/sync operations after this.
      */
@@ -237,12 +258,36 @@ class Auth {
         // SECURITY: Prevent concurrent refresh calls (race condition fix)
         if (this._refreshPromise) return this._refreshPromise;
 
-        this._refreshPromise = this._doRefreshSession();
+        this._refreshPromise = this._withRefreshLock();
         try {
             return await this._refreshPromise;
         } finally {
             this._refreshPromise = null;
         }
+    }
+
+    static async _withRefreshLock() {
+        // Serialize rotation across tabs so two tabs never present the same
+        // single-use refresh token (which the server treats as token reuse).
+        if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+            let entered = false;
+            try {
+                return await navigator.locks.request('journal-finance-auth-refresh', async () => {
+                    entered = true;
+                    // Another tab may have completed the refresh while we waited.
+                    const currentToken = this.getToken();
+                    if (currentToken && !this.isTokenExpired(currentToken)) {
+                        return currentToken;
+                    }
+                    return this._doRefreshSession();
+                });
+            } catch (e) {
+                // Only fall back when acquiring the lock itself failed; never retry a
+                // refresh that already reached the network (avoids double rotation).
+                if (entered || (e && e.isAuthError)) throw e;
+            }
+        }
+        return this._doRefreshSession();
     }
 
     static async _doRefreshSession() {
@@ -342,7 +387,9 @@ class Auth {
 
     static async fetchEntries(etag = null, trackConnection = true) {
         await this.ensureToken();
-        if (!this.isAuthenticated()) return [];
+        // Never treat a missing/expired session as an empty cloud dataset:
+        // callers like performSync would otherwise wipe the local cache.
+        if (!this.isAuthenticated()) throw this._expireSession();
         try {
             const headers = this.getHeaders();
             if (etag) {
@@ -498,6 +545,9 @@ class Auth {
                 headers: this.getHeaders()
             }, API_CONFIG.TIMEOUT, false);
 
+            if (res.status === 401) {
+                throw this._expireSession();
+            }
             if (!res.ok) throw new Error('Failed to fetch preferences');
             const json = await res.json();
 
@@ -512,6 +562,7 @@ class Auth {
             }
             return null;
         } catch (e) {
+            if (e && e.isAuthError) throw e;
             console.warn('Fetch Preferences Error (non-fatal):', e);
             return null; // Non-fatal: fallback to cached preferences
         }
@@ -519,7 +570,7 @@ class Auth {
 
     static async syncWithCloud(entries) {
         await this.ensureToken();
-        if (!this.isAuthenticated()) return [];
+        if (!this.isAuthenticated()) throw this._expireSession();
         try {
             const res = await fetchWithTimeout(`${API_CONFIG.BASE_URL}/api/data/sync`, {
                 method: 'POST',
@@ -542,7 +593,7 @@ class Auth {
 
     static async resetCloud() {
         await this.ensureToken();
-        if (!this.isAuthenticated()) return;
+        if (!this.isAuthenticated()) throw this._expireSession();
         try {
             const res = await fetchWithTimeout(`${API_CONFIG.BASE_URL}/api/data/reset`, {
                 method: 'DELETE',
