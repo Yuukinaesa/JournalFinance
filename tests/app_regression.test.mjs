@@ -205,6 +205,31 @@ async function run() {
         assert.deepEqual(ctx.redirects, ['login.html']);
     });
 
+    await test('PWA shortcut ?action=new is consumed once and the URL is cleaned', async () => {
+        const ctx = createContext();
+        const app = loadApp(ctx);
+        const cleaned = [];
+        ctx.window.history.replaceState = (_state, _title, url) => cleaned.push(url);
+
+        ctx.window.location.search = '?action=new&t=123';
+        assert.equal(app.consumeLaunchAction(), 'new');
+        assert.deepEqual(cleaned, ['/']);
+
+        // Second call has nothing left to consume and does not touch history.
+        ctx.window.location.search = '';
+        assert.equal(app.consumeLaunchAction(), null);
+        assert.equal(cleaned.length, 1);
+
+        // Other params are still cleaned without inventing an action.
+        ctx.window.location.search = '?t=999';
+        assert.equal(app.consumeLaunchAction(), null);
+        assert.deepEqual(cleaned, ['/', '/']);
+
+        // Malformed percent escapes do not throw.
+        ctx.window.location.search = '?action=%E0%A4%A';
+        assert.equal(app.consumeLaunchAction(), '%E0%A4%A');
+    });
+
     console.log('\n🎉 App Regression Suite: all passed');
 }
 

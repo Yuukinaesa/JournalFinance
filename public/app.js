@@ -89,10 +89,8 @@ window.app = {
                 this.showToast(`Halaman ini memakai kebijakan keamanan lama. Buka ${url}`);
             });
 
-            // Cleanup URL params
-            if (window.location.search) {
-                window.history.replaceState({}, document.title, window.location.pathname);
-            }
+            // PWA shortcuts (?action=new) are read once, then the URL is cleaned.
+            const launchAction = this.consumeLaunchAction();
 
             // SHOW USER INFO
             this.renderHeaderUser();
@@ -169,6 +167,11 @@ window.app = {
             this.initEventListeners();
             this.renderList();
 
+            // Honour the PWA shortcut "Tambah Catatan Baru" (?action=new).
+            if (launchAction === 'new') {
+                this.openModal(false);
+            }
+
             // CLOUDFLARE QUOTA OPTIMIZATION: Adaptive Smart Sync (Event-driven + 60s foreground)
             this.initAdaptiveSync();
 
@@ -185,6 +188,26 @@ window.app = {
             this.data = [];
             this.showToast('⚠️ Error initializing app.');
         }
+    },
+
+    /**
+     * Read one-shot launch parameters (PWA shortcuts) and clean the URL.
+     * Returns the requested action, if any.
+     */
+    consumeLaunchAction() {
+        const match = /[?&]action=([^&]*)/.exec(window.location.search || '');
+        let action = null;
+        if (match) {
+            try {
+                action = decodeURIComponent(match[1]);
+            } catch (_e) {
+                action = match[1]; // Malformed escape: keep the raw value
+            }
+        }
+        if (window.location.search) {
+            window.history.replaceState({}, document.title, window.location.pathname);
+        }
+        return action;
     },
 
     renderHeaderUser() {
