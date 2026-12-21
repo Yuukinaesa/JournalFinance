@@ -2,6 +2,13 @@ name = "catatan"
 main = "backend/worker.js"
 account_id = "fc88f1be58ad0c518397c428cded8980"
 compatibility_date = "2025-01-01"
+workers_dev = true
+preview_urls = true
+
+# Custom domain (avoids *.workers.dev networks that block/reset it)
+routes = [
+  { pattern = "catatan.arfan.biz.id", custom_domain = true }
+]
 
 # Binding Database
 [[d1_databases]]

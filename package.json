@@ -7,7 +7,6 @@
   "scripts": {
     "start": "npx wrangler dev",
     "deploy": "npx wrangler deploy",
-    "deploy:pages": "node scripts/deploy_pages.mjs",
     "test": "node tests/worker.test.mjs && node tests/security_regression.test.mjs && node tests/connection_regression.test.mjs && node tests/app_regression.test.mjs",
     "test:frontend": "node tests/validate_frontend.js",
     "test:qa": "node tests/qa_comprehensive.test.mjs",

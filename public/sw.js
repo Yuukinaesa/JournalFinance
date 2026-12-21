@@ -8,7 +8,7 @@
  * ======================================================================
  */
 
-const CACHE_VERSION = 'journal-finance-v2.9.8';
+const CACHE_VERSION = 'journal-finance-v2.9.9';
 const CACHE_NAME = `${CACHE_VERSION}-static`;
 const CACHE_DYNAMIC = `${CACHE_VERSION}-dynamic`;
 const CACHE_IMAGES = `${CACHE_VERSION}-images`;
@@ -226,7 +226,7 @@ async function trimCache(cacheName, maxSize) {
 self.addEventListener('message', (event) => {
     // SECURITY: Strict origin check for Service Worker messages
     const origin = event.origin;
-    if (origin !== self.location.origin && origin !== 'https://catatan.arfan-hidayat-priyantono.workers.dev') {
+    if (origin !== self.location.origin && origin !== 'https://catatan.arfan.biz.id' && origin !== 'https://catatan.arfan-hidayat-priyantono.workers.dev') {
         console.warn('SW: Rejecting cross-origin message from origin:', origin);
         return;
     }
@@ -238,7 +238,7 @@ self.addEventListener('message', (event) => {
 
     try {
         const sourceOrigin = new URL(event.source.url).origin;
-        if (sourceOrigin !== self.location.origin && sourceOrigin !== 'https://catatan.arfan-hidayat-priyantono.workers.dev') {
+        if (sourceOrigin !== self.location.origin && sourceOrigin !== 'https://catatan.arfan.biz.id' && sourceOrigin !== 'https://catatan.arfan-hidayat-priyantono.workers.dev') {
             console.warn('SW: Rejecting cross-origin message from:', sourceOrigin);
             return;
         }

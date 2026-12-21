@@ -332,15 +332,15 @@ async function run() {
         }
     });
 
-    await test('pages.dev mirror uses same-origin API and health endpoint', async () => {
-        const ctx = createContext('journal-finance.pages.dev');
+    await test('custom domain is primary API and same-origin; GitHub Pages uses it', async () => {
+        const ctx = createContext('catatan.arfan.biz.id');
         loadAuth(ctx);
         const Auth = ctx.window.Auth;
         assert.equal(Auth.getBaseUrl(), '');
         const API_CONFIG = vm.runInContext('API_CONFIG', ctx);
         assert.equal(API_CONFIG.BASE_URL, '');
 
-        const monitorCtx = createContext('journal-finance.pages.dev');
+        const monitorCtx = createContext('catatan.arfan.biz.id');
         const monitorCode = fs.readFileSync(path.join(PUBLIC_DIR, 'ConnectionMonitor.js'), 'utf8');
         monitorCtx.window.Auth = Auth;
         monitorCtx.Auth = Auth;
@@ -348,17 +348,15 @@ async function run() {
         const monitor = vm.runInContext('ConnectionMonitor', monitorCtx);
         assert.equal(monitor.API_URL, '');
 
-        // Worker-hosted and GitHub Pages behavior stays unchanged.
+        // Worker-hosted legacy domain keeps same-origin API behavior.
         const workerCtx = createContext('catatan.arfan-hidayat-priyantono.workers.dev');
         loadAuth(workerCtx);
         assert.equal(workerCtx.window.Auth.getBaseUrl(), '');
 
+        // GitHub Pages static frontend calls the custom domain (not workers.dev).
         const pagesCtx = createContext('yuukinaesa.github.io');
         loadAuth(pagesCtx);
-        assert.equal(
-            pagesCtx.window.Auth.getBaseUrl(),
-            'https://catatan.arfan-hidayat-priyantono.workers.dev'
-        );
+        assert.equal(pagesCtx.window.Auth.getBaseUrl(), 'https://catatan.arfan.biz.id');
     });
 
     console.log('\n🎉 Connection Regression Suite: all passed');

@@ -3,16 +3,17 @@
  * Connecting to Cloudflare Workers Backend
  */
 
-const WORKER_URL = 'https://catatan.arfan-hidayat-priyantono.workers.dev';
+const WORKER_URL = 'https://catatan.arfan.biz.id';
+const APP_HOSTNAME = window.location.hostname;
 
 const API_CONFIG = {
     // Logic Dual Support:
-    // 1. Cloudflare / Production (workers.dev or pages.dev) -> Relative Path
+    // 1. Cloudflare / Production (custom domain or workers.dev) -> Relative Path
     // 2. Localhost -> Local Backend (8787)
-    // 3. Static GitHub Pages -> Worker URL
-    BASE_URL: (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+    // 3. Static GitHub Pages -> Custom Worker Domain
+    BASE_URL: (APP_HOSTNAME === 'localhost' || APP_HOSTNAME === '127.0.0.1')
         ? 'http://127.0.0.1:8787'
-        : ((window.location.hostname.includes('workers.dev') || window.location.hostname.endsWith('.pages.dev')) ? '' : WORKER_URL),
+        : ((APP_HOSTNAME === 'catatan.arfan.biz.id' || APP_HOSTNAME.includes('workers.dev')) ? '' : WORKER_URL),
     TIMEOUT: 30000 // 30 seconds timeout for all requests
 };
 

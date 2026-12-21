@@ -53,6 +53,7 @@ export default {
         // In production, set env.ALLOWED_ORIGIN to your production domain
         const requestOrigin = request.headers.get('Origin');
         const allowedOrigins = [
+            'https://catatan.arfan.biz.id', // Custom domain (primary)
             'https://catatan.arfan-hidayat-priyantono.workers.dev',
             'https://journal-finance.pages.dev', // Cloudflare Pages
             'https://yuukinaesa.github.io', // GitHub Pages (frontend)
@@ -75,7 +76,7 @@ export default {
         const localConnect = (url.hostname === 'localhost' || url.hostname === '127.0.0.1')
             ? " http://127.0.0.1:8787 ws://127.0.0.1:8787 http://localhost:8787 ws://localhost:8787 http://localhost:3000 ws://localhost:3000 http://127.0.0.1:3000 ws://127.0.0.1:3000"
             : "";
-        const cspHeader = `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://catatan.arfan-hidayat-priyantono.workers.dev${localConnect}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests;`;
+        const cspHeader = `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://catatan.arfan.biz.id https://catatan.arfan-hidayat-priyantono.workers.dev${localConnect}; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests;`;
 
         // CORS Headers - NOW RESTRICTED
         const corsHeaders = {

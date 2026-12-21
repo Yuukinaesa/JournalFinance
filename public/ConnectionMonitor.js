@@ -32,7 +32,7 @@ const ConnectionMonitor = {
     get API_URL() {
         // Centralized: Use same URL as Auth module to prevent desync
         if (typeof Auth !== 'undefined' && Auth.getBaseUrl) return Auth.getBaseUrl();
-        return 'https://catatan.arfan-hidayat-priyantono.workers.dev';
+        return 'https://catatan.arfan.biz.id';
     },
 
     init() {
