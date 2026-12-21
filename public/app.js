@@ -184,8 +184,8 @@ window.app = {
                 userDiv.innerHTML = `
                         <div style="width: 8px; height: 8px; background: #10b981; border-radius: 50%;"></div>
                         <span style="max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${this.escapeHtml(user.username || user.email)}</span>
-                        <a href="#" id="btnLogoutAll" style="color: var(--text-muted); margin-left: 12px; text-decoration: none; font-size: 0.8rem;" title="Keluar semua perangkat">Keluar Semua</a>
-                        <a href="#" id="btnLogout" style="color: #ef4444; margin-left: 8px; text-decoration: none; font-weight: 600;">Keluar</a>
+                        <button type="button" id="btnLogoutAll" class="header-user-btn" title="Keluar semua perangkat">Keluar Semua</button>
+                        <button type="button" id="btnLogout" class="header-user-btn header-user-btn-danger">Keluar</button>
                      `;
                 document.body.appendChild(userDiv);
 
@@ -2116,21 +2116,18 @@ window.app = {
                     container.textContent = '';
                     const img = document.createElement('img');
                     img.src = imageData;
-                    img.style.cssText = 'width:100%; border-radius:8px; display:block; box-shadow: var(--shadow-sm); cursor: zoom-in;';
+                    img.className = 'entry-image';
                     img.loading = 'lazy';
-                    img.alt = 'Attachment';
-                    img.addEventListener('click', () => {
-                        const modal = document.createElement('div');
-                        modal.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.9);z-index:9999;display:flex;align-items:center;justify-content:center;cursor:zoom-out;';
-                        const modalImg = document.createElement('img');
-                        modalImg.src = imageData;
-                        modalImg.style.cssText = 'max-width:95%;max-height:95vh;border-radius:4px;box-shadow:0 0 30px rgba(0,0,0,0.5);';
-                        modalImg.alt = 'Full Attachment';
-                        modal.appendChild(modalImg);
-                        modal.addEventListener('click', () => modal.remove());
-                        document.body.appendChild(modal);
-                    });
-                    container.appendChild(img);
+                    img.alt = 'Lampiran catatan';
+
+                    const zoomBtn = document.createElement('button');
+                    zoomBtn.type = 'button';
+                    zoomBtn.className = 'image-zoom-btn';
+                    zoomBtn.setAttribute('aria-label', 'Perbesar lampiran gambar');
+                    zoomBtn.appendChild(img);
+                    zoomBtn.addEventListener('click', () => this.openImageLightbox(imageData, zoomBtn));
+
+                    container.appendChild(zoomBtn);
                 } else {
                     container.style.display = 'none';
                 }
@@ -2155,6 +2152,55 @@ window.app = {
         } else {
             await Promise.all(Array.from(containers).map(loadSingleImage));
         }
+    },
+
+    openImageLightbox(imageData, trigger = null) {
+        const previousFocus = trigger || document.activeElement;
+        const modal = document.createElement('div');
+        modal.className = 'image-lightbox';
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        modal.setAttribute('aria-label', 'Lampiran gambar diperbesar');
+        modal.tabIndex = -1;
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'close-modal image-lightbox-close';
+        closeBtn.setAttribute('aria-label', 'Tutup lampiran gambar');
+        closeBtn.textContent = '×';
+
+        const modalImg = document.createElement('img');
+        modalImg.src = imageData;
+        modalImg.className = 'image-lightbox-img';
+        modalImg.alt = 'Lampiran gambar diperbesar';
+
+        const onKeydown = (e) => {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                close();
+            } else if (e.key === 'Tab') {
+                e.preventDefault();
+                closeBtn.focus();
+            }
+        };
+        const close = () => {
+            document.removeEventListener('keydown', onKeydown);
+            modal.remove();
+            if (previousFocus && typeof previousFocus.focus === 'function' && document.contains(previousFocus)) {
+                previousFocus.focus();
+            }
+        };
+
+        modal.addEventListener('click', (e) => {
+            if (e.target === modal) close();
+        });
+        closeBtn.addEventListener('click', close);
+        document.addEventListener('keydown', onKeydown);
+
+        modal.appendChild(closeBtn);
+        modal.appendChild(modalImg);
+        document.body.appendChild(modal);
+        closeBtn.focus();
     },
 
 
@@ -2279,7 +2325,7 @@ window.app = {
                 el.classList.remove('open');
                 btn.removeEventListener('click', handler);
                 document.removeEventListener('keydown', onKeydown);
-                if (previousFocus && typeof previousFocus.focus === 'function') {
+                if (previousFocus && typeof previousFocus.focus === 'function' && document.contains(previousFocus)) {
                     previousFocus.focus();
                 }
                 resolve();
@@ -2317,7 +2363,7 @@ window.app = {
                 yesBtn.removeEventListener('click', onYes);
                 noBtn.removeEventListener('click', onNo);
                 document.removeEventListener('keydown', onKeydown);
-                if (previousFocus && typeof previousFocus.focus === 'function') {
+                if (previousFocus && typeof previousFocus.focus === 'function' && document.contains(previousFocus)) {
                     previousFocus.focus();
                 }
             };

@@ -40,15 +40,18 @@ async function handleRegister(e) {
     }
 
     const btn = e.target.querySelector('button[type="submit"]');
+    if (!btn || btn.disabled) return;
     const originalText = btn.innerHTML;
 
     // Loading
     btn.innerHTML = 'Mendaftarkan...';
     btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
     btn.style.opacity = '0.7';
 
     try {
         await Auth.register(email, password, username);
+        btn.removeAttribute('aria-busy');
         AuthUI.showToast('Registrasi berhasil! Silakan login.', 'success');
 
         setTimeout(() => {
@@ -64,6 +67,7 @@ async function handleRegister(e) {
             AuthUI.showToast('Gagal daftar: ' + (message || 'Terjadi kesalahan'));
         }
 
+        btn.removeAttribute('aria-busy');
         btn.innerHTML = originalText;
         btn.disabled = false;
         btn.style.opacity = '1';

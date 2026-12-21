@@ -65,6 +65,13 @@ class MockD1Database {
             return { meta: { changes: user ? 1 : 0 } };
         }
 
+        if (lowerSql.startsWith('delete from refresh_tokens')) {
+            const cutoff = bindings[0];
+            const initialLen = this.refreshTokens.length;
+            this.refreshTokens = this.refreshTokens.filter(t => typeof t.expires_at !== 'number' || t.expires_at > cutoff);
+            return { meta: { changes: initialLen - this.refreshTokens.length } };
+        }
+
         if (lowerSql.startsWith('insert into refresh_tokens')) {
             const [jti, user_id, token_hash, expires_at] = bindings;
             this.refreshTokens.push({ jti, user_id, token_hash, expires_at, revoked: 0, replaced_by: null });
@@ -695,6 +702,89 @@ async function run() {
         const res = await worker.fetch(req('GET', '/does-not-exist'), env, ctx);
         assert.equal(res.status, 404);
         assert.equal(await res.text(), 'Not found page');
+    });
+
+    await test('Refresh and preferences distinguish malformed JSON, DB errors, and auth errors', async () => {
+        const env = makeEnv();
+        const { token, refreshToken } = await registerAndLogin(env, 'errors@example.com', 'errorsuser');
+        const auth = { Authorization: `Bearer ${token}` };
+
+        // Malformed JSON payloads must be 400 with the standard error contract
+        const badRefresh = await worker.fetch(req('POST', '/api/auth/refresh', '{bad json'), env, ctx);
+        assert.equal(badRefresh.status, 400);
+        assert.equal((await badRefresh.json()).error, 'Malformed JSON payload');
+
+        const badPrefs = await worker.fetch(req('PUT', '/api/user/preferences', '{bad json', auth), env, ctx);
+        assert.equal(badPrefs.status, 400);
+        assert.equal((await badPrefs.json()).error, 'Malformed JSON payload');
+
+        // Database outage during refresh must be a 500, not 401 (client would log out on 4xx)
+        const originalExecute = env.DB._execute.bind(env.DB);
+        env.DB._execute = (sql, bindings, mode) => {
+            if (sql.toLowerCase().includes('refresh_tokens')) throw new Error('D1 unavailable');
+            return originalExecute(sql, bindings, mode);
+        };
+        const originalError = console.error;
+        console.error = () => {};
+        const refreshOutage = await worker.fetch(req('POST', '/api/auth/refresh', { refreshToken }), env, ctx);
+        assert.equal(refreshOutage.status, 500);
+        assert.equal((await refreshOutage.json()).error, 'Internal Server Error');
+
+        // Database outage during preferences update must be a 500, not a 400 validation error
+        env.DB._execute = (sql, bindings, mode) => {
+            if (sql.toLowerCase().includes('json_patch')) throw new Error('D1 unavailable');
+            return originalExecute(sql, bindings, mode);
+        };
+        const prefsOutage = await worker.fetch(req('PUT', '/api/user/preferences', { preferences: { theme: 'dark' } }, auth), env, ctx);
+        assert.equal(prefsOutage.status, 500);
+        assert.equal((await prefsOutage.json()).error, 'Internal Server Error');
+        env.DB._execute = originalExecute;
+        console.error = originalError;
+
+        // Invalid token remains a 401 auth error
+        const invalidRefresh = await worker.fetch(req('POST', '/api/auth/refresh', { refreshToken: 'not.a.valid.token' }), env, ctx);
+        assert.equal(invalidRefresh.status, 401);
+    });
+
+    await test('Expired refresh tokens are pruned on login and refresh', async () => {
+        const env = makeEnv();
+        const { refreshToken, userId } = await registerAndLogin(env, 'prune@example.com', 'pruneuser');
+        const nowSec = Math.floor(Date.now() / 1000);
+
+        env.DB.refreshTokens.push(
+            { jti: 'expired-row', user_id: userId, token_hash: 'dead', expires_at: nowSec - 60, revoked: 1, replaced_by: null },
+            { jti: 'future-row', user_id: userId, token_hash: 'live', expires_at: nowSec + 3600, revoked: 1, replaced_by: null }
+        );
+
+        const refresh = await worker.fetch(req('POST', '/api/auth/refresh', { refreshToken }), env, ctx);
+        assert.equal(refresh.status, 200);
+        assert.ok(!env.DB.refreshTokens.some(t => t.jti === 'expired-row'), 'expired token row should be pruned');
+        assert.ok(env.DB.refreshTokens.some(t => t.jti === 'future-row'), 'unexpired token row must be kept');
+
+        env.DB.refreshTokens.push(
+            { jti: 'expired-row-2', user_id: userId, token_hash: 'dead2', expires_at: nowSec - 10, revoked: 1, replaced_by: null }
+        );
+        const login = await worker.fetch(req('POST', '/api/auth/login', { email: 'prune@example.com', password: 'StrongPass123' }), env, ctx);
+        assert.equal(login.status, 200);
+        assert.ok(!env.DB.refreshTokens.some(t => t.jti === 'expired-row-2'), 'login should prune expired token rows');
+    });
+
+    await test('Login returns null preferences for corrupted or non-object stored JSON', async () => {
+        const env = makeEnv();
+        await registerAndLogin(env, 'prefslogin@example.com', 'prefslogin');
+        const user = env.DB.users.find(u => u.email === 'prefslogin@example.com');
+
+        for (const raw of ['{corrupt', '[1,2,3]', '"just-a-string"', '42']) {
+            user.preferences = raw;
+            const res = await worker.fetch(req('POST', '/api/auth/login', { email: 'prefslogin@example.com', password: 'StrongPass123' }), env, ctx);
+            assert.equal(res.status, 200);
+            assert.equal((await res.json()).user.preferences, null, `preferences should be null for ${raw}`);
+        }
+
+        user.preferences = '{"theme":"dark"}';
+        const valid = await worker.fetch(req('POST', '/api/auth/login', { email: 'prefslogin@example.com', password: 'StrongPass123' }), env, ctx);
+        assert.equal(valid.status, 200);
+        assert.deepEqual((await valid.json()).user.preferences, { theme: 'dark' });
     });
 
     await test('Worker 500 responses do not leak internal error details', async () => {

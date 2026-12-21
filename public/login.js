@@ -26,17 +26,20 @@ async function handleLogin(e) {
         return;
     }
     const btn = e.target.querySelector('button[type="submit"]');
+    if (!btn || btn.disabled) return;
     const originalText = btn.innerHTML;
 
     // Loading State
     btn.innerHTML = 'Memproses...';
     btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
     btn.style.opacity = '0.7';
 
     try {
         await Auth.login(email, password);
 
         // Success
+        btn.removeAttribute('aria-busy');
         btn.innerHTML = 'Berhasil!';
         btn.style.background = '#10b981';
 
@@ -54,6 +57,7 @@ async function handleLogin(e) {
         }
 
         // Reset Button
+        btn.removeAttribute('aria-busy');
         btn.innerHTML = originalText;
         btn.disabled = false;
         btn.style.opacity = '1';

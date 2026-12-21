@@ -198,33 +198,54 @@ export default {
                 if (path === '/api/auth/register' && method === 'POST') return await this.register(request, env, corsHeaders);
                 if (path === '/api/auth/login' && method === 'POST') return await this.login(request, env, corsHeaders);
 
-                        // REFRESH TOKEN ENDPOINT - Rotating refresh token with reuse detection
-                        if (path === '/api/auth/refresh' && method === 'POST') {
+                // REFRESH TOKEN ENDPOINT - Rotating refresh token with reuse detection
+                if (path === '/api/auth/refresh' && method === 'POST') {
+                    let body;
                     try {
-                        const body = await request.json();
-                        const refreshToken = body && typeof body === 'object' && !Array.isArray(body) ? body.refreshToken : null;
+                        body = await request.json();
+                    } catch {
+                        return new Response(JSON.stringify({ error: 'Malformed JSON payload' }), {
+                            status: 400,
+                            headers: corsHeaders
+                        });
+                    }
+                    const refreshToken = body && typeof body === 'object' && !Array.isArray(body) ? body.refreshToken : null;
 
-                        if (typeof refreshToken !== 'string' || !refreshToken) {
-                            return new Response(JSON.stringify({ error: 'Refresh token required' }), {
-                                status: 400,
-                                headers: corsHeaders
-                            });
-                        }
+                    if (typeof refreshToken !== 'string' || !refreshToken) {
+                        return new Response(JSON.stringify({ error: 'Refresh token required' }), {
+                            status: 400,
+                            headers: corsHeaders
+                        });
+                    }
 
-                        if (!env.JWT_SECRET) {
-                            throw new Error('JWT_SECRET not configured');
-                        }
+                    if (!env.JWT_SECRET) {
+                        console.error(JSON.stringify({ event: 'AUTH_REFRESH_FAILED', reason: 'Server configuration error', timestamp: Date.now() }));
+                        return new Response(JSON.stringify({ error: 'Server configuration error' }), {
+                            status: 500,
+                            headers: corsHeaders
+                        });
+                    }
 
-                        // Verify refresh token
-                        const payload = await this.verifyToken(refreshToken, env.JWT_SECRET);
+                    // Only token parsing/verification failures are auth errors (401).
+                    // Unexpected DB/infrastructure errors bubble up as 500 so clients keep sessions.
+                    let payload;
+                    try {
+                        payload = await this.verifyToken(refreshToken, env.JWT_SECRET);
+                    } catch {
+                        console.warn(JSON.stringify({ event: 'AUTH_REFRESH_FAILED', reason: 'Invalid or expired refresh token', timestamp: Date.now() }));
+                        return new Response(JSON.stringify({ error: 'Invalid or expired refresh token' }), {
+                            status: 401,
+                            headers: corsHeaders
+                        });
+                    }
 
-                        // Ensure it's actually a refresh token
-                        if (payload.type !== 'refresh') {
-                            return new Response(JSON.stringify({ error: 'Invalid token type' }), {
-                                status: 403,
-                                headers: corsHeaders
-                            });
-                        }
+                    // Ensure it's actually a refresh token
+                    if (!payload || typeof payload !== 'object' || payload.type !== 'refresh') {
+                        return new Response(JSON.stringify({ error: 'Invalid token type' }), {
+                            status: 403,
+                            headers: corsHeaders
+                        });
+                    }
 
                         // Check token version (logout-all invalidation)
                         const user = await env.DB.prepare('SELECT id, email, username, token_version FROM users WHERE id = ?').bind(payload.id).first();
@@ -342,6 +363,7 @@ export default {
                         await env.DB.prepare(
                             'INSERT INTO refresh_tokens (jti, user_id, token_hash, expires_at, revoked) VALUES (?, ?, ?, ?, 0)'
                         ).bind(newJti, user.id, newHash, newExpiresAt).run();
+                        await this.cleanupExpiredRefreshTokens(env, nowSec);
 
                         console.log(JSON.stringify({ event: 'AUTH_REFRESH_SUCCESS', userId: user.id, email: this.maskEmail(user.email), timestamp: Date.now() }));
                         return new Response(JSON.stringify({
@@ -351,17 +373,6 @@ export default {
                             refreshToken: newRefreshToken, // SECURITY: Rotate refresh token
                             expiresIn: CONSTANTS.JWT_ACCESS_TOKEN_EXPIRE_SEC
                         }), { headers: corsHeaders });
-
-                    } catch (e) {
-                        const reason = e && e.message === 'JWT_SECRET not configured'
-                            ? 'Server configuration error'
-                            : 'Invalid or expired refresh token';
-                        console.warn(JSON.stringify({ event: 'AUTH_REFRESH_FAILED', reason, timestamp: Date.now() }));
-                        return new Response(JSON.stringify({ error: 'Invalid or expired refresh token' }), {
-                            status: 401,
-                            headers: corsHeaders
-                        });
-                    }
                 }
 
                 if (path === '/api/auth/logout-all' && method === 'POST') {
@@ -386,18 +397,7 @@ export default {
                             .bind(user.id)
                             .first();
 
-                        let preferences = {};
-                        if (row && row.preferences) {
-                            try {
-                                const parsed = JSON.parse(row.preferences);
-                                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                                    preferences = parsed;
-                                }
-                            } catch {
-                                // Legacy/corrupted row: fall back to empty preferences instead of 500
-                                preferences = {};
-                            }
-                        }
+                        const preferences = this.parsePreferencesObject(row && row.preferences, {});
                         return new Response(JSON.stringify({ success: true, preferences }), { headers: corsHeaders });
                     } catch {
                         return new Response(JSON.stringify({ error: 'Failed to fetch preferences' }), { status: 500, headers: corsHeaders });
@@ -409,67 +409,63 @@ export default {
                     const user = await this.verifyAuth(request, env);
                     if (!user) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: corsHeaders });
 
+                    let body;
                     try {
-                        const body = await request.json();
-                        const preferences = body && typeof body === 'object' && !Array.isArray(body) ? body.preferences : null;
-                        if (!preferences) return new Response(JSON.stringify({ error: 'Preferences required' }), { status: 400, headers: corsHeaders });
-                        if (typeof preferences !== 'string' && (typeof preferences !== 'object' || Array.isArray(preferences))) {
-                            return new Response(JSON.stringify({ error: 'Invalid preferences format' }), { status: 400, headers: corsHeaders });
-                        }
-
-                        // Ensure it's a valid JSON string or object
-                        const prefString = typeof preferences === 'string' ? preferences : JSON.stringify(preferences);
-
-                        // SECURITY: Limit preferences size to prevent storage abuse
-                        if (prefString.length > 50000) {
-                            return new Response(JSON.stringify({ error: 'Preferences too large (max 50KB)' }), { status: 400, headers: corsHeaders });
-                        }
-
-                        // VALIDATE BEFORE WRITE: never persist unparseable or non-object preferences
-                        let parsedPreferences;
-                        try {
-                            parsedPreferences = JSON.parse(prefString);
-                        } catch {
-                            return new Response(JSON.stringify({ error: 'Invalid preferences format' }), { status: 400, headers: corsHeaders });
-                        }
-                        if (!parsedPreferences || typeof parsedPreferences !== 'object' || Array.isArray(parsedPreferences)) {
-                            return new Response(JSON.stringify({ error: 'Invalid preferences format' }), { status: 400, headers: corsHeaders });
-                        }
-
-                        // SERVER-SIDE MERGE: partial preference updates from multiple devices are
-                        // applied atomically with json_patch so devices cannot overwrite each other's keys.
-                        const mergePatch = JSON.stringify(parsedPreferences);
-                        await env.DB.prepare(`
-                            UPDATE users SET preferences = json_patch(
-                                CASE
-                                    WHEN json_valid(preferences) THEN
-                                        CASE WHEN json_type(preferences) = 'object' THEN preferences ELSE '{}' END
-                                    ELSE '{}'
-                                END,
-                                ?
-                            ) WHERE id = ?
-                        `).bind(mergePatch, user.id).run();
-
-                        let mergedPreferences = parsedPreferences;
-                        try {
-                            const updated = await env.DB.prepare('SELECT preferences FROM users WHERE id = ?')
-                                .bind(user.id)
-                                .first();
-                            if (updated && updated.preferences) {
-                                const parsed = JSON.parse(updated.preferences);
-                                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                                    mergedPreferences = parsed;
-                                }
-                            }
-                        } catch {
-                            // Fallback to client patch if read-back fails; write already succeeded.
-                            mergedPreferences = parsedPreferences;
-                        }
-
-                        return new Response(JSON.stringify({ success: true, preferences: mergedPreferences }), { headers: corsHeaders });
+                        body = await request.json();
                     } catch {
-                        return new Response(JSON.stringify({ error: 'Invalid data' }), { status: 400, headers: corsHeaders });
+                        return new Response(JSON.stringify({ error: 'Malformed JSON payload' }), { status: 400, headers: corsHeaders });
                     }
+                    const preferences = body && typeof body === 'object' && !Array.isArray(body) ? body.preferences : null;
+                    if (!preferences) return new Response(JSON.stringify({ error: 'Preferences required' }), { status: 400, headers: corsHeaders });
+                    if (typeof preferences !== 'string' && (typeof preferences !== 'object' || Array.isArray(preferences))) {
+                        return new Response(JSON.stringify({ error: 'Invalid preferences format' }), { status: 400, headers: corsHeaders });
+                    }
+
+                    // Ensure it's a valid JSON string or object
+                    const prefString = typeof preferences === 'string' ? preferences : JSON.stringify(preferences);
+
+                    // SECURITY: Limit preferences size to prevent storage abuse
+                    if (prefString.length > 50000) {
+                        return new Response(JSON.stringify({ error: 'Preferences too large (max 50KB)' }), { status: 400, headers: corsHeaders });
+                    }
+
+                    // VALIDATE BEFORE WRITE: never persist unparseable or non-object preferences
+                    let parsedPreferences;
+                    try {
+                        parsedPreferences = JSON.parse(prefString);
+                    } catch {
+                        return new Response(JSON.stringify({ error: 'Invalid preferences format' }), { status: 400, headers: corsHeaders });
+                    }
+                    if (!parsedPreferences || typeof parsedPreferences !== 'object' || Array.isArray(parsedPreferences)) {
+                        return new Response(JSON.stringify({ error: 'Invalid preferences format' }), { status: 400, headers: corsHeaders });
+                    }
+
+                    // SERVER-SIDE MERGE: partial preference updates from multiple devices are
+                    // applied atomically with json_patch so devices cannot overwrite each other's keys.
+                    const mergePatch = JSON.stringify(parsedPreferences);
+                    await env.DB.prepare(`
+                        UPDATE users SET preferences = json_patch(
+                            CASE
+                                WHEN json_valid(preferences) THEN
+                                    CASE WHEN json_type(preferences) = 'object' THEN preferences ELSE '{}' END
+                                ELSE '{}'
+                            END,
+                            ?
+                        ) WHERE id = ?
+                    `).bind(mergePatch, user.id).run();
+
+                    let mergedPreferences = parsedPreferences;
+                    try {
+                        const updated = await env.DB.prepare('SELECT preferences FROM users WHERE id = ?')
+                            .bind(user.id)
+                            .first();
+                        mergedPreferences = this.parsePreferencesObject(updated && updated.preferences, parsedPreferences);
+                    } catch {
+                        // Fallback to client patch if read-back fails; write already succeeded.
+                        mergedPreferences = parsedPreferences;
+                    }
+
+                    return new Response(JSON.stringify({ success: true, preferences: mergedPreferences }), { headers: corsHeaders });
                 }
 
                 // Protected Data Routes
@@ -857,10 +853,12 @@ export default {
         const refreshJti = crypto.randomUUID();
         const accessToken = await this.signToken(tokenPayload, secret, 'access');
         const refreshToken = await this.signToken({ ...tokenPayload, jti: refreshJti }, secret, 'refresh');
-        const refreshExpiresAt = Math.floor(Date.now() / 1000) + CONSTANTS.JWT_REFRESH_TOKEN_EXPIRE_SEC;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const refreshExpiresAt = nowSec + CONSTANTS.JWT_REFRESH_TOKEN_EXPIRE_SEC;
         await env.DB.prepare(
             'INSERT INTO refresh_tokens (jti, user_id, token_hash, expires_at, revoked) VALUES (?, ?, ?, ?, 0)'
         ).bind(refreshJti, user.id, await this.sha256Hex(refreshToken), refreshExpiresAt).run();
+        await this.cleanupExpiredRefreshTokens(env, nowSec);
 
         console.log(JSON.stringify({ event: 'AUTH_LOGIN_SUCCESS', userId: user.id, email: this.maskEmail(user.email), username: this.maskUsername(user.username), timestamp: Date.now() }));
         return new Response(JSON.stringify({
@@ -873,7 +871,7 @@ export default {
                 id: user.id,
                 email: user.email,
                 username: user.username,
-                preferences: (() => { try { return user.preferences ? JSON.parse(user.preferences) : null; } catch { return null; } })()
+                preferences: this.parsePreferencesObject(user.preferences, null)
             }
         }), { headers });
     },
@@ -1357,6 +1355,28 @@ export default {
      * Access tokens: 90 days (7776000 seconds)
      * Refresh tokens: 90 days (7776000 seconds)
      */
+    parsePreferencesObject(raw, fallback = null) {
+        if (!raw || typeof raw !== 'string') return fallback;
+        try {
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : fallback;
+        } catch {
+            return fallback;
+        }
+    },
+
+    async cleanupExpiredRefreshTokens(env, nowSec = Math.floor(Date.now() / 1000)) {
+        try {
+            await env.DB.prepare('DELETE FROM refresh_tokens WHERE expires_at <= ?').bind(nowSec).run();
+        } catch (e) {
+            console.warn(JSON.stringify({
+                event: 'REFRESH_TOKEN_CLEANUP_FAILED',
+                message: e && e.message ? e.message : 'unknown',
+                timestamp: Date.now()
+            }));
+        }
+    },
+
     async sha256Hex(value) {
         const data = new TextEncoder().encode(String(value));
         const digest = await crypto.subtle.digest('SHA-256', data);

@@ -743,8 +743,10 @@ select option {
     background: rgba(255, 255, 255, 0.05);
     border: 1px solid var(--border-glass);
     color: var(--text-muted);
-    width: 36px;
-    height: 36px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
     border-radius: 50%;
     display: flex;
     align-items: center;
@@ -759,6 +761,91 @@ select option {
     border-color: #ef4444;
     transform: rotate(90deg) scale(1.1);
     box-shadow: 0 4px 12px rgba(239, 68, 68, 0.3);
+}
+
+/* Header user controls (44px touch targets) */
+.header-user-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 10px;
+    border-radius: 10px;
+    font: inherit;
+    font-size: 0.8rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color 0.2s, color 0.2s;
+}
+
+.header-user-btn:hover,
+.header-user-btn:focus-visible {
+    background: rgba(127, 127, 127, 0.15);
+    color: var(--text-main);
+}
+
+.header-user-btn-danger {
+    color: #ef4444;
+    font-weight: 600;
+}
+
+.header-user-btn-danger:hover,
+.header-user-btn-danger:focus-visible {
+    color: #ef4444;
+    background: rgba(239, 68, 68, 0.12);
+}
+
+/* Entry attachment & lightbox */
+.image-zoom-btn {
+    display: block;
+    width: 100%;
+    padding: 0;
+    border: none;
+    background: transparent;
+    border-radius: 8px;
+    cursor: zoom-in;
+}
+
+.image-zoom-btn:focus-visible {
+    outline: 2px solid var(--primary, #6366f1);
+    outline-offset: 2px;
+}
+
+.entry-image {
+    width: 100%;
+    border-radius: 8px;
+    display: block;
+    box-shadow: var(--shadow-sm);
+}
+
+.image-lightbox {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.9);
+    z-index: 9999;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 64px 16px 16px;
+}
+
+.image-lightbox-close {
+    position: fixed;
+    top: 12px;
+    right: 12px;
+    z-index: 10000;
+    font-size: 1.5rem;
+    line-height: 1;
+}
+
+.image-lightbox-img {
+    max-width: 95%;
+    max-height: 90vh;
+    border-radius: 4px;
+    box-shadow: 0 0 30px rgba(0, 0, 0, 0.5);
 }
 
 .modal-title {

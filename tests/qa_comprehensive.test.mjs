@@ -87,6 +87,13 @@ class MockD1Database {
             return { meta: { changes: 1 } };
         }
 
+        if (lowerSql.startsWith('delete from refresh_tokens')) {
+            const cutoff = bindings[0];
+            const initialLen = this.refreshTokens.length;
+            this.refreshTokens = this.refreshTokens.filter(t => typeof t.expires_at !== 'number' || t.expires_at > cutoff);
+            return { meta: { changes: initialLen - this.refreshTokens.length } };
+        }
+
         if (lowerSql.startsWith('insert into refresh_tokens')) {
             const [jti, user_id, token_hash, expires_at] = bindings;
             this.refreshTokens.push({ jti, user_id, token_hash, expires_at, revoked: 0, replaced_by: null });
