@@ -34,6 +34,7 @@ function createContext() {
         String,
         Boolean,
         Intl,
+        crypto,
         URL: { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} },
         Blob,
         localStorage: {
@@ -228,6 +229,46 @@ async function run() {
         // Malformed percent escapes do not throw.
         ctx.window.location.search = '?action=%E0%A4%A';
         assert.equal(app.consumeLaunchAction(), '%E0%A4%A');
+    });
+
+    await test('restore remaps excluded IDs via Map and never resolves hostile ids to Object.prototype', async () => {
+        const ctx = createContext();
+        const app = loadApp(ctx);
+        app.db = {
+            saveRestorePoint: async () => {},
+            deleteRestorePoint: async () => {}
+        };
+        app.showProgress = () => {};
+        app.updateProgressUI = () => {};
+        app.hideProgress = () => {};
+        app.handleSuccess = () => {};
+        app.initPreferences = () => {};
+
+        const uploaded = [];
+        let capturedPreferences = null;
+        ctx.Auth = {
+            resetCloud: async () => {},
+            syncWithCloud: async (chunk) => { uploaded.push(...chunk); },
+            updatePreferences: async (prefs) => { capturedPreferences = prefs; }
+        };
+
+        await app.processRestoreMain({
+            version: 2,
+            entries: [
+                { id: 'old-1', date: '2026-01-02', title: 'A', type: 'saham', amount: 1, reason: '' },
+                { id: '__proto__', date: '2026-01-03', title: 'B', type: 'saham', amount: 2, reason: '' }
+            ],
+            preferences: { excludedExports: ['old-1', '__proto__', 'constructor'] }
+        });
+
+        assert.equal(uploaded.length, 2);
+        assert.ok(uploaded.every((e) => /^[0-9a-f-]{36}$/.test(e.id)), 'entry ids must be regenerated UUIDs');
+        assert.deepEqual(
+            capturedPreferences.excludedExports,
+            [uploaded[0].id, uploaded[1].id],
+            'real ids (even "__proto__") are remapped; "constructor" is dropped'
+        );
+        assert.ok(capturedPreferences.excludedExports.every((id) => typeof id === 'string'));
     });
 
     console.log('\n🎉 App Regression Suite: all passed');

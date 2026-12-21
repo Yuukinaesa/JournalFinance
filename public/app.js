@@ -609,10 +609,12 @@ window.app = {
             // Prevent ID collisions and allow cross-account imports
             // Note: Images are already merged into entriesToRestore.imageData at this point
             // so we only need to regenerate the entry IDs
-            const idMapping = {};
+            // A Map (not a plain object) so hostile IDs like "__proto__" cannot
+            // resolve to Object.prototype when remapping preferences below.
+            const idMapping = new Map();
             entriesToRestore.forEach(entry => {
                 const newId = crypto.randomUUID();
-                if (entry.id) idMapping[String(entry.id)] = newId;
+                if (entry.id) idMapping.set(String(entry.id), newId);
                 entry.id = newId;
             });
 
@@ -663,10 +665,10 @@ window.app = {
                 try {
                     // Update excluded IDs based on ID regeneration mapping
                     if (Array.isArray(json.preferences.excludedExports)) {
-                        json.preferences.excludedExports = json.preferences.excludedExports.map(oldId => idMapping[String(oldId)]).filter(Boolean);
+                        json.preferences.excludedExports = json.preferences.excludedExports.map(oldId => idMapping.get(String(oldId))).filter(Boolean);
                     }
                     if (Array.isArray(json.preferences.excludedTxts)) {
-                        json.preferences.excludedTxts = json.preferences.excludedTxts.map(oldId => idMapping[String(oldId)]).filter(Boolean);
+                        json.preferences.excludedTxts = json.preferences.excludedTxts.map(oldId => idMapping.get(String(oldId))).filter(Boolean);
                     }
 
                     await Auth.updatePreferences(json.preferences);
