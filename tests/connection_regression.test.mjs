@@ -447,6 +447,32 @@ async function run() {
         ]);
     });
 
+    await test('sticky fallback blocked by CSP reports once and reverts to same-origin', async () => {
+        const ctx = createContext('catatan.arfan-hidayat-priyantono.workers.dev');
+        // Simulate a previous page in this tab having activated the fallback.
+        ctx.window.sessionStorage = { getItem: () => '1', setItem: () => {} };
+        const requests = [];
+        ctx.fetch = async (url) => {
+            requests.push(url);
+            if (url.startsWith('https://catatan.arfan.biz.id')) {
+                throw new TypeError("Failed to fetch. Refused to connect because it violates the document's Content Security Policy.");
+            }
+            throw new TypeError('Failed to fetch');
+        };
+        const fetchWithTimeout = loadAuth(ctx);
+
+        await assert.rejects(() => fetchWithTimeout('/api/auth/login'));
+        assert.deepEqual(requests, ['https://catatan.arfan.biz.id/api/auth/login']);
+        assert.equal(vm.runInContext('apiFallbackBlocked', ctx), true);
+
+        // The blocked cross-origin URL is not retried for later requests.
+        await assert.rejects(() => fetchWithTimeout('/api/health'));
+        assert.deepEqual(requests, [
+            'https://catatan.arfan.biz.id/api/auth/login',
+            '/api/health'
+        ]);
+    });
+
     console.log('\n🎉 Connection Regression Suite: all passed');
 }
 

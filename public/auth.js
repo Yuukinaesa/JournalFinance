@@ -134,6 +134,12 @@ async function fetchWithTimeout(url, options = {}, timeout = API_CONFIG.TIMEOUT,
     try {
         return await fetchOnce(target, options, timeout, trackConnection);
     } catch (err) {
+        // A cached page can enforce an old CSP that blocks the custom domain.
+        // Report it once and stop using the blocked URL for this page load.
+        if (!apiFallbackBlocked && target !== url && isCspRefusal(err)) {
+            apiFallbackBlocked = true;
+            notifyFallbackBlocked();
+        }
         if (apiFallbackActive || apiFallbackBlocked || !canUseApiFallback() || !isRelative || !isNetworkFetchFailure(err)) {
             throw err;
         }

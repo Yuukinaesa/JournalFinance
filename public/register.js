@@ -61,8 +61,16 @@ async function handleRegister(e) {
     } catch (err) {
         console.error(err);
         const message = err && err.message ? err.message : '';
-        if (err && (err.name === 'AbortError' || /timeout/i.test(message) || message === 'Failed to fetch' || /network/i.test(message))) {
-            AuthUI.showToast('Gagal terhubung ke server. Periksa koneksi internet lalu coba lagi.');
+        const legacyHost = window.location.hostname.endsWith('.workers.dev');
+        const cspBlocked = /content security policy|refused to connect/i.test(message);
+        if (cspBlocked) {
+            AuthUI.showToast(legacyHost
+                ? 'Halaman ini dibatasi kebijakan keamanan lama. Buka https://catatan.arfan.biz.id lalu daftar di sana.'
+                : 'Permintaan diblokir oleh kebijakan keamanan halaman.');
+        } else if (err && (err.name === 'AbortError' || /timeout/i.test(message) || message === 'Failed to fetch' || /network/i.test(message))) {
+            AuthUI.showToast(legacyHost
+                ? 'Gagal terhubung ke server. Jaringan mungkin memblokir domain ini. Buka https://catatan.arfan.biz.id.'
+                : 'Gagal terhubung ke server. Periksa koneksi internet lalu coba lagi.');
         } else {
             AuthUI.showToast('Gagal daftar: ' + (message || 'Terjadi kesalahan'));
         }

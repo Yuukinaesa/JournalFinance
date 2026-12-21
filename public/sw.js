@@ -8,7 +8,7 @@
  * ======================================================================
  */
 
-const CACHE_VERSION = 'journal-finance-v2.9.11';
+const CACHE_VERSION = 'journal-finance-v2.9.12';
 const CACHE_NAME = `${CACHE_VERSION}-static`;
 const CACHE_DYNAMIC = `${CACHE_VERSION}-dynamic`;
 const CACHE_IMAGES = `${CACHE_VERSION}-images`;
@@ -159,7 +159,10 @@ async function networkFirstStrategy(request, cacheName, maxSize) {
         const cachedResponse = await caches.match(request);
 
         if (cachedResponse) {
-            return cachedResponse;
+            // Navigation shells may carry an outdated CSP; keep them usable.
+            return request.mode === 'navigate'
+                ? allowCustomDomainInCsp(cachedResponse)
+                : cachedResponse;
         }
 
         // No cache available, return offline page or error
@@ -171,6 +174,49 @@ async function networkFirstStrategy(request, cacheName, maxSize) {
             })
         });
     }
+}
+
+/**
+ * A cached HTML shell can carry an old CSP (header and/or meta tag) that does
+ * not allow the custom-domain API fallback. Extend connect-src with our own API
+ * origin so the app keeps working when *.workers.dev is blocked by the network.
+ */
+async function allowCustomDomainInCsp(response) {
+    const contentType = response.headers.get('Content-Type') || '';
+    if (response.status !== 200 || !contentType.includes('text/html')) {
+        return response;
+    }
+
+    const headers = new Headers(response.headers);
+    const cspHeader = headers.get('Content-Security-Policy');
+    if (cspHeader) {
+        headers.set('Content-Security-Policy', extendConnectSrc(cspHeader));
+    }
+
+    const html = await response.text();
+    const patchedHtml = html.replace(
+        /<meta[^>]+http-equiv=["']Content-Security-Policy["'][^>]*>/gi,
+        (tag) => tag.replace(/connect-src[^;"]*/i,
+            (directive) => directive.includes('https://catatan.arfan.biz.id')
+                ? directive
+                : `${directive} https://catatan.arfan.biz.id`)
+    );
+
+    // The body was decoded to text, so length/encoding headers no longer apply.
+    headers.delete('Content-Length');
+    headers.delete('Content-Encoding');
+
+    return new Response(patchedHtml, {
+        status: response.status,
+        statusText: response.statusText,
+        headers
+    });
+}
+
+function extendConnectSrc(csp) {
+    if (csp.includes('https://catatan.arfan.biz.id')) return csp;
+    return csp.replace(/connect-src[^;]*/i,
+        (directive) => `${directive} https://catatan.arfan.biz.id`);
 }
 
 /**
