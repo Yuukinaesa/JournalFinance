@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 
 const PUBLIC_DIR = path.join(process.cwd(), 'public');
 
-function createContext() {
+function createContext(hostname = 'example.com') {
     const calls = { recordSuccess: 0, recordFailure: [], aborted: false };
     const instance = {
         recordSuccess() { calls.recordSuccess++; },
@@ -38,7 +38,7 @@ function createContext() {
         Intl,
         ConnectionMonitor: instance,
         window: {
-            location: { hostname: 'example.com', protocol: 'https:', replace: () => {} },
+            location: { hostname, protocol: 'https:', replace: () => {} },
             addEventListener: () => {}
         },
         document: {
@@ -55,7 +55,7 @@ function createContext() {
             setItem: (k, v) => storage.set(k, String(v)),
             removeItem: (k) => storage.delete(k)
         },
-        location: { hostname: 'example.com', protocol: 'https:', replace: () => {} },
+        location: { hostname, protocol: 'https:', replace: () => {} },
         fetch: null,
         calls
     };
@@ -330,6 +330,35 @@ async function run() {
         } finally {
             console.warn = originalWarn;
         }
+    });
+
+    await test('pages.dev mirror uses same-origin API and health endpoint', async () => {
+        const ctx = createContext('journal-finance.pages.dev');
+        loadAuth(ctx);
+        const Auth = ctx.window.Auth;
+        assert.equal(Auth.getBaseUrl(), '');
+        const API_CONFIG = vm.runInContext('API_CONFIG', ctx);
+        assert.equal(API_CONFIG.BASE_URL, '');
+
+        const monitorCtx = createContext('journal-finance.pages.dev');
+        const monitorCode = fs.readFileSync(path.join(PUBLIC_DIR, 'ConnectionMonitor.js'), 'utf8');
+        monitorCtx.window.Auth = Auth;
+        monitorCtx.Auth = Auth;
+        vm.runInContext(monitorCode, monitorCtx, { filename: 'ConnectionMonitor.js' });
+        const monitor = vm.runInContext('ConnectionMonitor', monitorCtx);
+        assert.equal(monitor.API_URL, '');
+
+        // Worker-hosted and GitHub Pages behavior stays unchanged.
+        const workerCtx = createContext('catatan.arfan-hidayat-priyantono.workers.dev');
+        loadAuth(workerCtx);
+        assert.equal(workerCtx.window.Auth.getBaseUrl(), '');
+
+        const pagesCtx = createContext('yuukinaesa.github.io');
+        loadAuth(pagesCtx);
+        assert.equal(
+            pagesCtx.window.Auth.getBaseUrl(),
+            'https://catatan.arfan-hidayat-priyantono.workers.dev'
+        );
     });
 
     console.log('\n🎉 Connection Regression Suite: all passed');

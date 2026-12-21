@@ -7,11 +7,12 @@ const WORKER_URL = 'https://catatan.arfan-hidayat-priyantono.workers.dev';
 
 const API_CONFIG = {
     // Logic Dual Support:
-    // 1. Cloudflare / Production -> Relative Path
+    // 1. Cloudflare / Production (workers.dev or pages.dev) -> Relative Path
     // 2. Localhost -> Local Backend (8787)
+    // 3. Static GitHub Pages -> Worker URL
     BASE_URL: (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
         ? 'http://127.0.0.1:8787'
-        : (window.location.hostname.includes('workers.dev') ? '' : WORKER_URL),
+        : ((window.location.hostname.includes('workers.dev') || window.location.hostname.endsWith('.pages.dev')) ? '' : WORKER_URL),
     TIMEOUT: 30000 // 30 seconds timeout for all requests
 };
 
@@ -53,9 +54,10 @@ class Auth {
         return localStorage.getItem('auth_token');
     }
 
-    // Expose the resolved base URL for other modules (e.g., ConnectionMonitor)
+    // Expose the resolved base URL for other modules (e.g., ConnectionMonitor).
+    // An empty string means same-origin (relative URLs).
     static getBaseUrl() {
-        return API_CONFIG.BASE_URL || WORKER_URL;
+        return API_CONFIG.BASE_URL;
     }
 
     static getUser() {
