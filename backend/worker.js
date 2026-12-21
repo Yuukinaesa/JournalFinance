@@ -19,7 +19,7 @@ const CONSTANTS = {
     JWT_REFRESH_TOKEN_EXPIRE_SEC: 7776000,  // 90 days (long-lived for UX)
 
     // Password Security
-    PBKDF2_ITERATIONS: 100000,              // OWASP minimum
+    PBKDF2_ITERATIONS: 600000,              // OWASP 2023 recommendation for PBKDF2-HMAC-SHA256
     PBKDF2_KEY_LENGTH: 256,                 // 256 bits
     PBKDF2_SALT_LENGTH: 16,                 // 16 bytes (128 bits)
 
@@ -42,6 +42,19 @@ const DUMMY_PASSWORD_HASH = `pbkdf2$${CONSTANTS.PBKDF2_ITERATIONS}$${'0'.repeat(
 // Millisecond-precision sync marker. The schema historically stored seconds,
 // which made ETags collide when two writes happened within the same second.
 const SQL_NOW_MS = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+
+/**
+ * Parse a JSON request body without throwing.
+ * Returns { ok: true, body } on success or { ok: false } for malformed JSON,
+ * so callers can answer 400 instead of leaking an internal 500 error.
+ */
+async function readJsonBody(request) {
+    try {
+        return { ok: true, body: await request.json() };
+    } catch {
+        return { ok: false, body: null };
+    }
+}
 
 export default {
     async fetch(request, env, _ctx) {
@@ -128,7 +141,7 @@ export default {
                 console.warn(JSON.stringify({ event: 'RATE_LIMIT_EXCEEDED', ip: this.maskIP(clientIp), path, count: limitData.count, timestamp: currentTime }));
                 return new Response(JSON.stringify({ error: 'Too Many Requests (Rate Limit Exceeded)' }), {
                     status: 429,
-                    headers: corsHeaders
+                    headers: { ...corsHeaders, 'Retry-After': '60' }
                 });
             }
         }
@@ -149,7 +162,7 @@ export default {
                 console.warn(JSON.stringify({ event: 'AUTH_RATE_LIMIT_EXCEEDED', ip: this.maskIP(clientIp), path, count: authLimitData.count, timestamp: currentTime }));
                 return new Response(JSON.stringify({ error: 'Too Many Auth Attempts. Try again later.' }), {
                     status: 429,
-                    headers: corsHeaders
+                    headers: { ...corsHeaders, 'Retry-After': '60' }
                 });
             }
             // Secure cleanup: Evict oldest 20% of entries instead of clearing all (prevents rate-limit reset bypass)
@@ -623,7 +636,11 @@ export default {
                             return new Response(JSON.stringify({ error: 'Invalid Content-Type' }), { status: 400, headers: corsHeaders });
                         }
 
-                        const parsedBody = await request.json();
+                        const parsed = await readJsonBody(request);
+                        if (!parsed.ok) {
+                            return new Response(JSON.stringify({ error: 'Malformed JSON payload' }), { status: 400, headers: corsHeaders });
+                        }
+                        const parsedBody = parsed.body;
                         if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
                             return new Response(JSON.stringify({ error: 'Invalid request payload' }), { status: 400, headers: corsHeaders });
                         }
@@ -823,7 +840,12 @@ export default {
     // --- AUTH LOGIC (Same as before) ---
 
     async register(request, env, headers) {
-        const body = await request.json();
+        const parsed = await readJsonBody(request);
+        if (!parsed.ok) {
+            console.warn(JSON.stringify({ event: 'AUTH_REGISTER_FAILED', reason: 'Malformed JSON payload', timestamp: Date.now() }));
+            return new Response(JSON.stringify({ error: 'Malformed JSON payload' }), { status: 400, headers });
+        }
+        const body = parsed.body;
         const { email, username, password } = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
 
         // INPUT VALIDATION - SECURITY CRITICAL
@@ -880,7 +902,12 @@ export default {
     },
 
     async login(request, env, headers) {
-        const body = await request.json(); // 'email' field can now contain email OR username
+        const parsed = await readJsonBody(request);
+        if (!parsed.ok) {
+            console.warn(JSON.stringify({ event: 'AUTH_LOGIN_FAILED', reason: 'Malformed JSON payload', timestamp: Date.now() }));
+            return new Response(JSON.stringify({ error: 'Malformed JSON payload' }), { status: 400, headers });
+        }
+        const body = parsed.body; // 'email' field can now contain email OR username
         const { email, password } = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
 
         // INPUT VALIDATION
@@ -915,13 +942,18 @@ export default {
             return new Response(JSON.stringify({ error: 'Invalid credentials' }), { status: 401, headers });
         }
 
-        // AUTO-UPGRADE: If user has legacy SHA-256 hash, upgrade to PBKDF2
-        if (isValid && !user.password_hash.startsWith('pbkdf2$')) {
-            const newHash = await this.hashPassword(password);
-            await env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?')
-                .bind(newHash, user.id)
-                .run();
-            // Note: Silent upgrade, user doesn't need to know
+        // AUTO-UPGRADE: legacy SHA-256 hashes and PBKDF2 hashes below the
+        // current OWASP iteration count are rehashed after a valid login.
+        if (isValid) {
+            const isPbkdf2 = user.password_hash.startsWith('pbkdf2$');
+            const storedIterations = isPbkdf2 ? parseInt(user.password_hash.split('$')[1], 10) : 0;
+            if (!isPbkdf2 || !Number.isFinite(storedIterations) || storedIterations < CONSTANTS.PBKDF2_ITERATIONS) {
+                const newHash = await this.hashPassword(password);
+                await env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?')
+                    .bind(newHash, user.id)
+                    .run();
+                // Note: Silent upgrade, user doesn't need to know
+            }
         }
 
         // ENTERPRISE SECURITY: Force use of Environment Variable
@@ -964,7 +996,11 @@ export default {
 
 
     async syncData(request, env, user, headers) {
-        const body = await request.json();
+        const parsed = await readJsonBody(request);
+        if (!parsed.ok) {
+            return new Response(JSON.stringify({ error: 'Malformed JSON payload' }), { status: 400, headers });
+        }
+        const body = parsed.body;
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
             return new Response(JSON.stringify({ error: 'Invalid request payload' }), { status: 400, headers });
         }
@@ -1257,18 +1293,18 @@ export default {
      * SECURE PASSWORD HASHING - PBKDF2-SHA256
      * Replaces vulnerable SHA-256 with industry-standard password hashing
      * Format: pbkdf2$iterations$salt$hash
-     * - 100,000 iterations (OWASP recommended minimum)
+     * - OWASP-recommended iteration count (CONSTANTS.PBKDF2_ITERATIONS)
      * - Random 16-byte salt per user
      * - Resistant to rainbow tables, brute force, GPU cracking
      */
     async hashPassword(password) {
         // Generate random salt (16 bytes = 128 bits)
-        const saltBuffer = crypto.getRandomValues(new Uint8Array(16));
+        const saltBuffer = crypto.getRandomValues(new Uint8Array(CONSTANTS.PBKDF2_SALT_LENGTH));
         const salt = Array.from(saltBuffer).map(b => b.toString(16).padStart(2, '0')).join('');
 
         // PBKDF2 parameters (OWASP recommendations)
-        const iterations = 100000; // Minimum recommended as of 2023
-        const keyLength = 256; // 256 bits = 32 bytes
+        const iterations = CONSTANTS.PBKDF2_ITERATIONS;
+        const keyLength = CONSTANTS.PBKDF2_KEY_LENGTH;
 
         // Derive key using PBKDF2
         const encoder = new TextEncoder();

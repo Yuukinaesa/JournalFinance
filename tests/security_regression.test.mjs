@@ -954,6 +954,82 @@ async function run() {
         assert.equal((await res.json()).error, 'Internal Server Error');
     });
 
+    await test('Malformed JSON bodies return 400 on register, login, sync and entries', async () => {
+        const env = makeEnv();
+        for (const path of ['/api/auth/register', '/api/auth/login']) {
+            const res = await worker.fetch(req('POST', path, '{not-json'), env, ctx);
+            assert.equal(res.status, 400, `${path} must reject malformed JSON with 400`);
+            assert.equal((await res.json()).error, 'Malformed JSON payload');
+        }
+
+        const { token } = await registerAndLogin(env, 'json-body@example.com', 'jsonbody');
+        for (const path of ['/api/data/sync', '/api/entries']) {
+            const res = await worker.fetch(
+                req('POST', path, '{not-json', { Authorization: `Bearer ${token}` }),
+                env,
+                ctx
+            );
+            assert.equal(res.status, 400, `${path} must reject malformed JSON with 400`);
+            assert.equal((await res.json()).error, 'Malformed JSON payload');
+        }
+    });
+
+    await test('PBKDF2 hashes below the current iteration count upgrade on login', async () => {
+        const env = makeEnv();
+        const password = 'UpgradePass123';
+        const salt = 'ab'.repeat(16);
+        const saltBytes = new Uint8Array(salt.match(/.{1,2}/g).map((b) => parseInt(b, 16)));
+        const keyMaterial = await crypto.subtle.importKey(
+            'raw', new TextEncoder().encode(password), { name: 'PBKDF2' }, false, ['deriveBits']
+        );
+        const bits = await crypto.subtle.deriveBits(
+            { name: 'PBKDF2', salt: saltBytes, iterations: 1000, hash: 'SHA-256' }, keyMaterial, 256
+        );
+        const hashHex = Array.from(new Uint8Array(bits)).map((b) => b.toString(16).padStart(2, '0')).join('');
+        env.DB.users.push({
+            id: ++env.DB.lastId,
+            email: 'weak-pbkdf2@example.com',
+            username: 'weakpbkdf2',
+            password_hash: `pbkdf2$1000$${salt}$${hashHex}`,
+            token_version: 1,
+            preferences: null
+        });
+
+        const login = await worker.fetch(req('POST', '/api/auth/login', {
+            email: 'weak-pbkdf2@example.com',
+            password
+        }), env, ctx);
+        assert.equal(login.status, 200);
+
+        const stored = env.DB.users.find((u) => u.email === 'weak-pbkdf2@example.com');
+        const iterations = parseInt(stored.password_hash.split('$')[1], 10);
+        assert.ok(iterations >= 600000, `weak hash must be upgraded, got ${iterations}`);
+
+        // The upgraded hash still authenticates.
+        const again = await worker.fetch(req('POST', '/api/auth/login', {
+            email: 'weak-pbkdf2@example.com',
+            password
+        }), env, ctx);
+        assert.equal(again.status, 200);
+    });
+
+    await test('Rate-limited responses advertise Retry-After', async () => {
+        const env = makeEnv();
+        const ip = { 'CF-Connecting-IP': '203.0.113.77' };
+        let limited = null;
+        for (let i = 0; i < 8; i++) {
+            const res = await worker.fetch(
+                req('POST', '/api/auth/login', { email: 'nobody@example.com', password: 'WrongPass123' }, ip),
+                env,
+                ctx
+            );
+            if (res.status === 429) { limited = res; break; }
+        }
+        assert.ok(limited, 'auth rate limiter must kick in');
+        assert.equal(limited.headers.get('Retry-After'), '60');
+        assert.equal(await limited.json().then((d) => d.error), 'Too Many Auth Attempts. Try again later.');
+    });
+
     console.log('\n🎉 Security Regression Suite: all passed');
 }
 
