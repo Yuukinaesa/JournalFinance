@@ -1866,6 +1866,18 @@ window.app = {
         this.openModal(true);
     },
 
+    _findActionButton(action, id) {
+        // Static selector + dataset comparison: never interpolate entry IDs into CSS selectors.
+        const buttons = document.querySelectorAll(`button[data-action="${action}"]`);
+        const targetId = String(id);
+        for (const btn of buttons) {
+            if (btn && btn.dataset && String(btn.dataset.id) === targetId) {
+                return btn;
+            }
+        }
+        return null;
+    },
+
     async toggleHighlight(id) {
         if (this.isSaving) return; // Prevent concurrent modification
         if (!this.canPerformWriteOperation()) return;
@@ -1873,7 +1885,7 @@ window.app = {
         if (!entry) return;
         this.isSaving = true;
         // Visual feedback
-        const btn = document.querySelector(`button[data-action="highlight"][data-id="${id}"]`);
+        const btn = this._findActionButton('highlight', id);
         if (btn) btn.style.opacity = '0.5';
         try {
             entry.highlight = !entry.highlight;
@@ -1898,7 +1910,7 @@ window.app = {
         if (!entry) return;
         this.isSaving = true;
         // Visual feedback
-        const btn = document.querySelector(`button[data-action="pin"][data-id="${id}"]`);
+        const btn = this._findActionButton('pin', id);
         if (btn) btn.style.opacity = '0.5';
         try {
             entry.pinned = !entry.pinned;
@@ -1927,7 +1939,7 @@ window.app = {
         }
 
         // Update DOM element directly instead of re-rendering full list
-        const btn = document.querySelector(`button[data-action="toggle-export"][data-id="${id}"]`);
+        const btn = this._findActionButton('toggle-export', id);
         if (btn) {
             btn.classList.toggle('excluded', this.excludedExportIds.has(idStr));
         }
@@ -1955,7 +1967,7 @@ window.app = {
         }
 
         // Update DOM element directly instead of re-rendering full list
-        const btn = document.querySelector(`button[data-action="toggle-txt"][data-id="${id}"]`);
+        const btn = this._findActionButton('toggle-txt', id);
         if (btn) {
             btn.classList.toggle('excluded', this.excludedTxtIds.has(idStr));
         }

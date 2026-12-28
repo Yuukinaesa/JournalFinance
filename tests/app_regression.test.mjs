@@ -271,6 +271,31 @@ async function run() {
         assert.ok(capturedPreferences.excludedExports.every((id) => typeof id === 'string'));
     });
 
+    await test('action button lookup uses static selectors and matches dataset ids safely', async () => {
+        const ctx = createContext();
+        const app = loadApp(ctx);
+        const selectors = [];
+        const toggled = [];
+        const match = {
+            dataset: { id: 'entry_1' },
+            classList: { toggle: (cls, on) => toggled.push([cls, on]) }
+        };
+        ctx.document.querySelectorAll = (selector) => {
+            selectors.push(selector);
+            return selector === 'button[data-action="toggle-export"]' ? [match] : [];
+        };
+        ctx.Auth = { updatePreferences: async () => ({}) };
+
+        // Hostile id must never be interpolated into a CSS selector.
+        assert.equal(app._findActionButton('highlight', 'x"] , button[data-id="y'), null);
+        assert.equal(selectors[0], 'button[data-action="highlight"]');
+
+        app.toggleExportSelection('entry_1');
+        assert.ok(selectors.includes('button[data-action="toggle-export"]'));
+        assert.deepEqual(toggled, [['excluded', true]]);
+        assert.ok(app.excludedExportIds.has('entry_1'));
+    });
+
     console.log('\n🎉 App Regression Suite: all passed');
 }
 

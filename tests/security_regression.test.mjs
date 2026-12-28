@@ -676,6 +676,89 @@ async function run() {
         assert.equal(withImg.title, 'Image Updated');
     });
 
+    await test('Bulk sync clears image only on explicit null and preserves it on invalid payloads', async () => {
+        const env = makeEnv();
+        const { token } = await registerAndLogin(env, 'syncnull@example.com', 'syncnulluser');
+        const auth = { Authorization: `Bearer ${token}` };
+        const now = Date.now();
+        const img = 'data:image/png;base64,' + btoa('hello');
+
+        const seed = await worker.fetch(req('POST', '/api/data/sync', {
+            entries: [
+                { id: 'sync_clearable', date: '2026-01-01', title: 'Clearable', type: 'saham', amount: 0, imageData: img, timestamp: now },
+                { id: 'sync_keepable', date: '2026-01-02', title: 'Keepable', type: 'saham', amount: 0, imageData: img, timestamp: now }
+            ]
+        }, auth), env, ctx);
+        assert.equal(seed.status, 200);
+        assert.equal(env.DB.entries.find(e => e.id === 'sync_clearable').has_image, 1);
+        assert.equal(env.DB.entries.find(e => e.id === 'sync_keepable').has_image, 1);
+
+        // Explicit null clears image data and flag while updating metadata.
+        const clear = await worker.fetch(req('POST', '/api/data/sync', {
+            entries: [{ id: 'sync_clearable', date: '2026-01-03', title: 'Cleared', type: 'saham', amount: 0, imageData: null, timestamp: now + 1 }]
+        }, auth), env, ctx);
+        assert.equal(clear.status, 200);
+        const clearable = env.DB.entries.find(e => e.id === 'sync_clearable');
+        assert.equal(clearable.has_image, 0);
+        assert.equal(clearable.image_data, null);
+        assert.equal(clearable.title, 'Cleared');
+
+        // Missing imageData preserves the stored image.
+        const missing = await worker.fetch(req('POST', '/api/data/sync', {
+            entries: [{ id: 'sync_keepable', date: '2026-01-04', title: 'Kept Missing', type: 'saham', amount: 0, timestamp: now + 2 }]
+        }, auth), env, ctx);
+        assert.equal(missing.status, 200);
+        let keepable = env.DB.entries.find(e => e.id === 'sync_keepable');
+        assert.equal(keepable.has_image, 1);
+        assert.ok(keepable.image_data);
+        assert.equal(keepable.title, 'Kept Missing');
+
+        // Invalid image payload is ignored and must not wipe the stored image.
+        const invalid = await worker.fetch(req('POST', '/api/data/sync', {
+            entries: [{ id: 'sync_keepable', date: '2026-01-05', title: 'Kept Invalid', type: 'saham', amount: 0, imageData: 'not-an-image', timestamp: now + 3 }]
+        }, auth), env, ctx);
+        assert.equal(invalid.status, 200);
+        keepable = env.DB.entries.find(e => e.id === 'sync_keepable');
+        assert.equal(keepable.has_image, 1);
+        assert.ok(keepable.image_data);
+        assert.equal(keepable.title, 'Kept Invalid');
+    });
+
+    await test('Entry creation rejects IDs owned by another user without touching their data', async () => {
+        const env = makeEnv();
+        const owner = await registerAndLogin(env, 'idowner@example.com', 'idowner');
+        const intruder = await registerAndLogin(env, 'idintruder@example.com', 'idintruder');
+        const authOwner = { Authorization: `Bearer ${owner.token}` };
+        const authIntruder = { Authorization: `Bearer ${intruder.token}` };
+
+        const create = await worker.fetch(req('POST', '/api/entries', {
+            id: 'shared_entry_id', date: '2026-02-01', title: 'Owner Title', type: 'saham', amount: 0, timestamp: Date.now()
+        }, authOwner), env, ctx);
+        assert.equal(create.status, 200);
+
+        // Owner can still update their own entry.
+        const ownUpdate = await worker.fetch(req('POST', '/api/entries', {
+            id: 'shared_entry_id', date: '2026-02-02', title: 'Owner Updated', type: 'saham', amount: 0, timestamp: Date.now()
+        }, authOwner), env, ctx);
+        assert.equal(ownUpdate.status, 200);
+
+        // Another user cannot hijack the ID or alter the owner's row.
+        const hijack = await worker.fetch(req('POST', '/api/entries', {
+            id: 'shared_entry_id', date: '2026-02-03', title: 'Hijacked', type: 'kripto', amount: 0, imageData: null, timestamp: Date.now()
+        }, authIntruder), env, ctx);
+        assert.equal(hijack.status, 409);
+        const stored = env.DB.entries.find(e => e.id === 'shared_entry_id');
+        assert.equal(stored.user_id, owner.userId);
+        assert.equal(stored.title, 'Owner Updated');
+        assert.equal(stored.date, '2026-02-02');
+        assert.equal(stored.type, 'saham');
+
+        const listOwner = await worker.fetch(req('GET', '/api/entries', null, authOwner), env, ctx);
+        assert.equal((await listOwner.json()).data.length, 1);
+        const listIntruder = await worker.fetch(req('GET', '/api/entries', null, authIntruder), env, ctx);
+        assert.deepEqual((await listIntruder.json()).data, []);
+    });
+
     await test('Refresh rejects deleted user and rotated tokens uniformly', async () => {
         const env = makeEnv();
         const { refreshToken, userId } = await registerAndLogin(env, 'deletedrefresh@example.com', 'deletedrefresh');

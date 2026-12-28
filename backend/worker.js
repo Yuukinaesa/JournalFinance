@@ -735,7 +735,7 @@ export default {
                         const hasImage = !!imageDataToSave;
 
                         // SAVE TO DATABASE (with validated data)
-                        await env.DB.batch([
+                        const batchResults = await env.DB.batch([
                             env.DB.prepare(`
                                 INSERT OR IGNORE INTO entries (id, user_id, date, title, type, amount, reason, highlight, pinned, has_image, image_data, timestamp, last_synced)
                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${SQL_NOW_MS})
@@ -755,6 +755,14 @@ export default {
                                 e.id, user.id
                             )
                         ]);
+
+                        // Entries are globally keyed by id: if the INSERT was ignored and
+                        // the owner-scoped UPDATE matched no row, the id belongs to another
+                        // user. Report a conflict instead of pretending the write succeeded.
+                        const updateResult = Array.isArray(batchResults) ? batchResults[1] : null;
+                        if (updateResult && updateResult.meta && updateResult.meta.changes === 0) {
+                            return new Response(JSON.stringify({ error: 'Entry ID already exists' }), { status: 409, headers: corsHeaders });
+                        }
 
                         return new Response(JSON.stringify({ success: true, id: e.id }), { headers: corsHeaders });
                     }
@@ -1088,35 +1096,38 @@ export default {
                     timestamp = Date.now();
                 }
 
+                // Image semantics mirror POST /api/entries:
+                // - missing/undefined: preserve stored image (metadata-only update)
+                // - null: explicit clear
+                // - valid base64 data URL: set/replace image
+                // - anything else: ignore invalid payload and preserve stored image
                 let imageData = null;
-                const hasExplicitImageData = e.imageData !== undefined && e.imageData !== null;
-                if (hasExplicitImageData) {
-                    if (typeof e.imageData === 'string' && this.isValidBase64Image(e.imageData)) {
+                let imageUpdate = 'preserve';
+                if (Object.prototype.hasOwnProperty.call(e, 'imageData') && e.imageData !== undefined) {
+                    if (e.imageData === null) {
+                        imageUpdate = 'clear';
+                    } else if (typeof e.imageData === 'string' && this.isValidBase64Image(e.imageData)) {
+                        imageUpdate = 'set';
                         imageData = e.imageData;
-                    } else {
-                        // Invalid image, clear it
-                        imageData = null;
                     }
                 }
-                // DATA INTEGRITY: has_image always mirrors actual image_data
-                const hasImage = imageData ? 1 : 0;
 
                 // Push Insert (for new entries only)
                 batchStmts.push(insertStmt.bind(
                     e.id, user.id, dateStr, title, type,
-                    amount, reason, highlight, pinned, hasImage, imageData, timestamp
+                    amount, reason, highlight, pinned, imageUpdate === 'set' ? 1 : 0, imageData, timestamp
                 ));
 
-                // Push Update - choose correct statement based on whether imageData is provided
-                if (hasExplicitImageData) {
-                    // Image data explicitly provided - update it
+                // Push Update - only touch image_data when explicitly set/cleared;
+                // metadata-only updates preserve stored image_data and derive has_image.
+                if (imageUpdate !== 'preserve') {
+                    const hasImage = imageUpdate === 'set' ? 1 : 0;
                     batchStmts.push(updateWithImageStmt.bind(
                         dateStr, title, type, amount, reason,
                         highlight, pinned, hasImage, imageData, timestamp,
                         e.id, user.id
                     ));
                 } else {
-                    // No image data in payload - preserve existing image_data in DB
                     batchStmts.push(updateMetadataStmt.bind(
                         dateStr, title, type, amount, reason,
                         highlight, pinned, timestamp,
