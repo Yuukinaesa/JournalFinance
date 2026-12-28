@@ -60,6 +60,57 @@ async function readJsonBody(request) {
     }
 }
 
+const STRICT_DECIMAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * Parse a numeric input strictly. Only finite JSON numbers or plain decimal
+ * strings are accepted; booleans, arrays, objects and partial strings like
+ * "12abc" or "0x10" return NaN.
+ */
+function parseStrictNumber(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (!trimmed || !STRICT_DECIMAL_RE.test(trimmed)) return NaN;
+        const parsed = Number(trimmed);
+        return Number.isFinite(parsed) ? parsed : NaN;
+    }
+    return NaN;
+}
+
+/**
+ * Parse a millisecond timestamp strictly. Partial numeric strings and floats
+ * are rejected so callers can fall back deterministically.
+ */
+function parseStrictTimestamp(value) {
+    if (typeof value === 'number') {
+        return Number.isInteger(value) && value >= 0 ? value : NaN;
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (!/^\d+$/.test(trimmed)) return NaN;
+        return Number(trimmed);
+    }
+    return NaN;
+}
+
+function parseBooleanFlag(value) {
+    return value === true || value === 1 || value === '1' || value === 'true';
+}
+
+/**
+ * Round to 4 decimal places without overflowing JS safe integers at large
+ * magnitudes (amount * 10000 exceeds 2^53 near 1e12).
+ */
+function roundFinancialAmount(amount) {
+    return Number(amount.toFixed(4));
+}
+
+function isJsonContentType(headerValue) {
+    if (typeof headerValue !== 'string') return false;
+    return headerValue.split(';', 1)[0].trim().toLowerCase() === 'application/json';
+}
+
 export default {
     async fetch(request, env, _ctx) {
         const url = new URL(request.url);
@@ -577,14 +628,9 @@ export default {
 
                     // 1. GET ALL ENTRIES (Lightweight - No Images) + ETag Quota Optimization
                     if (path === '/api/entries' && method === 'GET') {
-                        // CLOUDFLARE QUOTA OPTIMIZATION: Check lightweight metadata ETag first
-                        const summary = await env.DB.prepare(
-                            'SELECT MAX(last_synced) as latest_sync, COUNT(id) as total FROM entries WHERE user_id = ?'
-                        ).bind(user.id).first();
-
-                        const latestSync = (summary && summary.latest_sync) ? summary.latest_sync : 0;
-                        const totalCount = (summary && summary.total) ? summary.total : 0;
-                        const etag = `W/"${latestSync}-${totalCount}"`;
+                        // CLOUDFLARE QUOTA OPTIMIZATION: per-user monotonic revision
+                        // read from a single users row; avoids scanning entries on 304.
+                        const etag = await this.getEntriesEtag(env, user.id);
 
                         const clientEtag = request.headers.get('If-None-Match');
                         if (clientEtag && clientEtag === etag) {
@@ -634,9 +680,8 @@ export default {
 
                     // 3. CREATE / UPDATE ENTRY (Upsert) - WITH COMPREHENSIVE VALIDATION
                     if (path === '/api/entries' && method === 'POST') {
-                        // SECURITY: Validate Content-Type
-                        const contentType = request.headers.get('Content-Type');
-                        if (!contentType || !contentType.includes('application/json')) {
+                        // SECURITY: Validate Content-Type (exact application/json media type)
+                        if (!isJsonContentType(request.headers.get('Content-Type'))) {
                             return new Response(JSON.stringify({ error: 'Invalid Content-Type' }), { status: 400, headers: corsHeaders });
                         }
 
@@ -680,14 +725,14 @@ export default {
                             return new Response(JSON.stringify({ error: 'Invalid type' }), { status: 400, headers: corsHeaders });
                         }
 
-                        // 5. Amount Validation (number, reasonable range, financial rounding)
+                        // 5. Amount Validation (strict number, reasonable range, financial rounding)
                         let amount = 0;
                         if (e.amount !== undefined && e.amount !== null) {
-                            amount = parseFloat(e.amount);
-                            if (isNaN(amount) || amount < CONSTANTS.MIN_AMOUNT_VALUE || amount > CONSTANTS.MAX_AMOUNT_VALUE) {
+                            amount = parseStrictNumber(e.amount);
+                            if (!Number.isFinite(amount) || amount < CONSTANTS.MIN_AMOUNT_VALUE || amount > CONSTANTS.MAX_AMOUNT_VALUE) {
                                 return new Response(JSON.stringify({ error: 'Invalid amount' }), { status: 400, headers: corsHeaders });
                             }
-                            amount = Math.round(amount * 10000) / 10000;
+                            amount = roundFinancialAmount(amount);
                         }
 
                         // 6. Reason Validation (max 5000 chars)
@@ -700,52 +745,69 @@ export default {
                         }
 
                         // 7. Boolean Validation
-                        const highlight = !!e.highlight;
-                        const pinned = !!e.pinned;
+                        const highlight = parseBooleanFlag(e.highlight);
+                        const pinned = parseBooleanFlag(e.pinned);
 
                         // 8. Timestamp Validation
                         let timestamp = Date.now();
                         if (e.timestamp !== undefined && e.timestamp !== null) {
-                            timestamp = parseInt(e.timestamp);
-                            if (isNaN(timestamp) || timestamp < 0 || timestamp > Date.now() + CONSTANTS.MAX_FUTURE_TIMESTAMP_MS) {
-                                timestamp = Date.now(); // Fallback to current time if invalid
+                            const parsedTimestamp = parseStrictTimestamp(e.timestamp);
+                            if (Number.isFinite(parsedTimestamp) && parsedTimestamp <= Date.now() + CONSTANTS.MAX_FUTURE_TIMESTAMP_MS) {
+                                timestamp = parsedTimestamp;
                             }
                         }
 
                         // 9. Image Data Validation (base64, max ~10MB)
-                        const exists = await env.DB.prepare('SELECT id, image_data FROM entries WHERE id = ? AND user_id = ?').bind(e.id, user.id).first();
+                        // Image semantics:
+                        // - missing/undefined: preserve stored image (metadata-only UPDATE, no blob read/write)
+                        // - null: explicit clear
+                        // - valid base64 data URL: set/replace image
+                        let imageUpdate = 'preserve';
                         let imageDataToSave = null;
                         if (e.imageData !== undefined) {
-                            if (e.imageData !== null) {
+                            if (e.imageData === null) {
+                                imageUpdate = 'clear';
+                            } else {
                                 if (typeof e.imageData !== 'string') {
                                     return new Response(JSON.stringify({ error: 'Invalid image data type' }), { status: 400, headers: corsHeaders });
                                 }
                                 if (!this.isValidBase64Image(e.imageData)) {
                                     return new Response(JSON.stringify({ error: 'Invalid image format or size' }), { status: 400, headers: corsHeaders });
                                 }
+                                imageUpdate = 'set';
                                 imageDataToSave = e.imageData;
                             }
-                            // e.imageData === null explicitly clears the image (imageDataToSave stays null)
-                        } else {
-                            imageDataToSave = exists ? exists.image_data : null;
                         }
 
                         // DATA INTEGRITY: has_image is always derived from stored image_data.
                         // Client-provided hasImage flags are ignored to prevent phantom images.
-                        const hasImage = !!imageDataToSave;
+                        const hasImage = imageUpdate === 'set';
 
-                        // SAVE TO DATABASE (with validated data)
-                        const batchResults = await env.DB.batch([
-                            env.DB.prepare(`
-                                INSERT OR IGNORE INTO entries (id, user_id, date, title, type, amount, reason, highlight, pinned, has_image, image_data, timestamp, last_synced)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${SQL_NOW_MS})
-                            `).bind(
-                                e.id, user.id, e.date, title, e.type, amount, reason,
-                                highlight ? 1 : 0, pinned ? 1 : 0, hasImage ? 1 : 0, imageDataToSave, timestamp
-                            ),
-                            env.DB.prepare(`
+                        const insertStmt = env.DB.prepare(`
+                            INSERT OR IGNORE INTO entries (id, user_id, date, title, type, amount, reason, highlight, pinned, has_image, image_data, timestamp, last_synced)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${SQL_NOW_MS})
+                        `).bind(
+                            e.id, user.id, e.date, title, e.type, amount, reason,
+                            highlight ? 1 : 0, pinned ? 1 : 0, hasImage ? 1 : 0, imageDataToSave, timestamp
+                        );
+
+                        const updateStmt = imageUpdate === 'preserve'
+                            ? env.DB.prepare(`
                                 UPDATE entries SET
-                                date=?, title=?, type=?, amount=?, reason=?, 
+                                date=?, title=?, type=?, amount=?, reason=?,
+                                highlight=?, pinned=?,
+                                has_image=CASE WHEN image_data IS NOT NULL AND image_data != '' THEN 1 ELSE 0 END,
+                                timestamp=?,
+                                last_synced=${SQL_NOW_MS}
+                                WHERE id = ? AND user_id = ?
+                            `).bind(
+                                e.date, title, e.type, amount, reason,
+                                highlight ? 1 : 0, pinned ? 1 : 0, timestamp,
+                                e.id, user.id
+                            )
+                            : env.DB.prepare(`
+                                UPDATE entries SET
+                                date=?, title=?, type=?, amount=?, reason=?,
                                 highlight=?, pinned=?, has_image=?, image_data=?, timestamp=?,
                                 last_synced=${SQL_NOW_MS}
                                 WHERE id = ? AND user_id = ?
@@ -753,8 +815,14 @@ export default {
                                 e.date, title, e.type, amount, reason,
                                 highlight ? 1 : 0, pinned ? 1 : 0, hasImage ? 1 : 0, imageDataToSave, timestamp,
                                 e.id, user.id
-                            )
-                        ]);
+                            );
+
+                        const bumpRevisionStmt = env.DB.prepare(
+                            'UPDATE users SET entries_rev = entries_rev + 1 WHERE id = ?'
+                        ).bind(user.id);
+
+                        // SAVE TO DATABASE (with validated data)
+                        const batchResults = await env.DB.batch([insertStmt, updateStmt, bumpRevisionStmt]);
 
                         // Entries are globally keyed by id: if the INSERT was ignored and
                         // the owner-scoped UPDATE matched no row, the id belongs to another
@@ -774,7 +842,10 @@ export default {
                         if (entryId.length > CONSTANTS.MAX_ENTRY_ID_LENGTH) {
                             return new Response(JSON.stringify({ error: 'Invalid entry ID' }), { status: 400, headers: corsHeaders });
                         }
-                        await env.DB.prepare('DELETE FROM entries WHERE id = ? AND user_id = ?').bind(entryId, user.id).run();
+                        await env.DB.batch([
+                            env.DB.prepare('DELETE FROM entries WHERE id = ? AND user_id = ?').bind(entryId, user.id),
+                            env.DB.prepare('UPDATE users SET entries_rev = entries_rev + 1 WHERE id = ?').bind(user.id)
+                        ]);
                         return new Response(JSON.stringify({ success: true }), { headers: corsHeaders });
                     }
 
@@ -1007,7 +1078,17 @@ export default {
 
 
 
+    async getEntriesEtag(env, userId) {
+        const row = await env.DB.prepare('SELECT entries_rev FROM users WHERE id = ?').bind(userId).first();
+        const rawRev = row && row.entries_rev !== undefined && row.entries_rev !== null ? Number(row.entries_rev) : 0;
+        const revision = Number.isFinite(rawRev) ? Math.trunc(rawRev) : 0;
+        return `W/"rev-${revision}"`;
+    },
+
     async syncData(request, env, user, headers) {
+        if (!isJsonContentType(request.headers.get('Content-Type'))) {
+            return new Response(JSON.stringify({ error: 'Invalid Content-Type' }), { status: 400, headers });
+        }
         const parsed = await readJsonBody(request);
         if (!parsed.ok) {
             return new Response(JSON.stringify({ error: 'Malformed JSON payload' }), { status: 400, headers });
@@ -1081,18 +1162,18 @@ export default {
                 const validTypes = ['saham', 'kripto', 'barang', 'peristiwa', 'lainnya'];
                 const type = validTypes.includes(e.type) ? e.type : 'lainnya';
 
-                let amount = parseFloat(e.amount);
+                let amount = parseStrictNumber(e.amount);
                 if (!Number.isFinite(amount) || amount < CONSTANTS.MIN_AMOUNT_VALUE || amount > CONSTANTS.MAX_AMOUNT_VALUE) amount = 0;
-                amount = Math.round(amount * 10000) / 10000;
+                amount = roundFinancialAmount(amount);
 
                 let reason = typeof e.reason === 'string' ? this.sanitizeInput(e.reason) : '';
                 if (reason.length > CONSTANTS.MAX_REASON_LENGTH) reason = reason.substring(0, CONSTANTS.MAX_REASON_LENGTH);
 
-                const highlight = !!e.highlight ? 1 : 0;
-                const pinned = !!e.pinned ? 1 : 0;
+                const highlight = parseBooleanFlag(e.highlight) ? 1 : 0;
+                const pinned = parseBooleanFlag(e.pinned) ? 1 : 0;
 
-                let timestamp = parseInt(e.timestamp);
-                if (isNaN(timestamp) || timestamp < 0 || timestamp > Date.now() + CONSTANTS.MAX_FUTURE_TIMESTAMP_MS) {
+                let timestamp = parseStrictTimestamp(e.timestamp);
+                if (!Number.isFinite(timestamp) || timestamp > Date.now() + CONSTANTS.MAX_FUTURE_TIMESTAMP_MS) {
                     timestamp = Date.now();
                 }
 
@@ -1138,9 +1219,16 @@ export default {
 
             // Execute Batch
             if (batchStmts.length > 0) {
-                // Split into chunks if too large (D1 limit is usually high, but safe practice)
-                const CHUNK_SIZE = 100; // 50 entries * 2 statements = 100
-                for (let i = 0; i < batchStmts.length; i += CHUNK_SIZE) {
+                // Bump the per-user revision once atomically with the first chunk.
+                const bumpStmt = env.DB.prepare(
+                    'UPDATE users SET entries_rev = entries_rev + 1 WHERE id = ?'
+                ).bind(user.id);
+                // Keep insert/update pairs together across chunk boundaries:
+                // 49 entries (98 statements) + 1 bump = 99 statements in chunk 1.
+                const CHUNK_SIZE = 100;
+                const FIRST_CHUNK_STMTS = 98;
+                await env.DB.batch([bumpStmt, ...batchStmts.slice(0, FIRST_CHUNK_STMTS)]);
+                for (let i = FIRST_CHUNK_STMTS; i < batchStmts.length; i += CHUNK_SIZE) {
                     await env.DB.batch(batchStmts.slice(i, i + CHUNK_SIZE));
                 }
             }
@@ -1158,8 +1246,7 @@ export default {
             imageData: null // Explicitly null to indicate need for fetch if hasImage=true
         }));
 
-        const latestSync = results.reduce((max, e) => Math.max(max, e.last_synced || 0), 0);
-        const etag = `W/"${latestSync}-${results.length}"`;
+        const etag = await this.getEntriesEtag(env, user.id);
         return new Response(JSON.stringify({ success: true, entries: normalized }), {
             headers: {
                 ...headers,
@@ -1171,7 +1258,10 @@ export default {
 
     async resetData(request, env, user, headers) {
         try {
-            await env.DB.prepare('DELETE FROM entries WHERE user_id = ?').bind(user.id).run();
+            await env.DB.batch([
+                env.DB.prepare('DELETE FROM entries WHERE user_id = ?').bind(user.id),
+                env.DB.prepare('UPDATE users SET entries_rev = entries_rev + 1 WHERE id = ?').bind(user.id)
+            ]);
             return new Response(JSON.stringify({ success: true, message: 'Cloud data wiped' }), { headers });
         } catch (e) {
             console.error(JSON.stringify({ event: 'RESET_DATA_FAILED', userId: user.id, message: e && e.message ? e.message : 'unknown', timestamp: Date.now() }));

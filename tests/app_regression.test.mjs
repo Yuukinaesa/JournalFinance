@@ -296,6 +296,46 @@ async function run() {
         assert.ok(app.excludedExportIds.has('entry_1'));
     });
 
+    await test('migrateFromLocalStorage skips malformed legacy items and keeps them for retry', async () => {
+        const ctx = createContext();
+        const app = loadApp(ctx);
+        app.showProgress = () => {};
+        app.updateProgressUI = () => {};
+        app.hideProgress = () => {};
+        app.renderList = () => {};
+        app.showToast = (msg) => ctx.toasts.push(msg);
+
+        const legacy = [
+            { id: 'legacy_ok', date: '2026-01-01', type: 'saham', amount: 50, title: 'Legacy Valid', reason: '' },
+            null,
+            42
+        ];
+        ctx.localStorage.setItem(app.STORAGE_KEY, JSON.stringify(legacy));
+
+        const saved = [];
+        ctx.Auth = {
+            saveEntry: async (entry) => {
+                saved.push(entry);
+                return { success: true };
+            },
+            fetchEntries: async () => Object.assign([{ ...saved[0] }], { etag: 'etag-1' })
+        };
+
+        const originalError = console.error;
+        console.error = () => {};
+        try {
+            await app.migrateFromLocalStorage();
+        } finally {
+            console.error = originalError;
+        }
+
+        assert.equal(saved.length, 1);
+        assert.equal(saved[0].id, 'legacy_ok');
+        assert.deepEqual(JSON.parse(ctx.localStorage.getItem(app.STORAGE_KEY)), [null, 42]);
+        assert.ok(ctx.toasts.some(t => t.includes('1/3')));
+        assert.equal(app.lastSyncETag, 'etag-1');
+    });
+
     console.log('\n🎉 App Regression Suite: all passed');
 }
 

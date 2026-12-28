@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     token_version INTEGER DEFAULT 1,
     preferences TEXT, -- JSON string for user preferences (theme, etc.)
+    entries_rev INTEGER NOT NULL DEFAULT 0, -- Monotonic revision for ETag invalidation
     created_at INTEGER DEFAULT (strftime('%s', 'now'))
 );
 

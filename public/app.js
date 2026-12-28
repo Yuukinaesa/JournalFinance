@@ -716,6 +716,12 @@ window.app = {
 
                     for (let i = 0; i < parsed.length; i++) {
                         const entry = parsed[i];
+                        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+                            // Keep malformed legacy items in storage instead of aborting migration.
+                            failedIndexes.add(i);
+                            console.error('Migration skipped invalid legacy item at index:', i);
+                            continue;
+                        }
                         try {
                             // Format check
                             const newEntry = {
@@ -737,7 +743,10 @@ window.app = {
                             this.updateProgressUI((i / parsed.length) * 100, 'restore', `Migrasi ${i + 1}/${parsed.length}`);
                         } catch (err) {
                             failedIndexes.add(i);
-                            console.error('Migration failed for item ID:', entry.id, err.message);
+                            const safeId = (typeof entry.id === 'string' || typeof entry.id === 'number')
+                                ? String(entry.id)
+                                : 'unknown';
+                            console.error('Migration failed for item ID:', safeId, err && err.message ? err.message : err);
                         }
                     }
 

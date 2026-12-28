@@ -57,7 +57,7 @@ class MockD1Database {
             if (this.users.find(u => u.email === email)) throw new Error('UNIQUE constraint failed: users.email');
 
             const id = ++this.lastId;
-            const newUser = { id, email, username, password_hash, token_version: 1 };
+            const newUser = { id, email, username, password_hash, token_version: 1, entries_rev: 0 };
             this.users.push(newUser);
             return { meta: { last_row_id: id } };
         }
@@ -85,6 +85,7 @@ class MockD1Database {
             const id = bindings[bindings.length - 1];
             const user = this.users.find(u => u.id === id);
             if (user) {
+                if (lowerSql.includes('entries_rev')) user.entries_rev = (user.entries_rev || 0) + 1;
                 if (lowerSql.includes('token_version')) user.token_version = (user.token_version || 1) + 1;
                 if (lowerSql.includes('password_hash')) user.password_hash = bindings[0];
                 if (lowerSql.includes('json_patch')) {

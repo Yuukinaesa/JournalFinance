@@ -62,9 +62,17 @@ class MockD1Database {
         if (sqlLower.includes('insert into users')) {
             const [email, username, password_hash] = bindings;
             const id = ++this.lastId;
-            const newUser = { id, email, username, password_hash, token_version: 1 };
+            const newUser = { id, email, username, password_hash, token_version: 1, entries_rev: 0 };
             this.users.push(newUser);
             result = { meta: { last_row_id: id } };
+        }
+        else if (sqlLower.includes('update users')) {
+            const id = bindings[bindings.length - 1];
+            const user = this.users.find(u => u.id === id);
+            if (user && sqlLower.includes('entries_rev')) {
+                user.entries_rev = (user.entries_rev || 0) + 1;
+            }
+            result = { meta: { changes: user ? 1 : 0 } };
         }
         else if (sqlLower.includes('from users where username')) {
             const [username] = bindings;

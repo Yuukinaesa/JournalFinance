@@ -45,7 +45,7 @@ class MockD1Database {
             if (this.users.find(u => u.username === username)) throw new Error('UNIQUE constraint failed: users.username');
             if (this.users.find(u => u.email === email)) throw new Error('UNIQUE constraint failed: users.email');
             const id = ++this.lastId;
-            const newUser = { id, email, username, password_hash, token_version: 1, preferences: null };
+            const newUser = { id, email, username, password_hash, token_version: 1, preferences: null, entries_rev: 0 };
             this.users.push(newUser);
             return { meta: { last_row_id: id } };
         }
@@ -67,6 +67,7 @@ class MockD1Database {
             const id = bindings[bindings.length - 1];
             const user = this.users.find(u => u.id === id);
             if (user) {
+                if (lowerSql.includes('entries_rev')) user.entries_rev = (user.entries_rev || 0) + 1;
                 if (lowerSql.includes('token_version')) user.token_version = (user.token_version || 1) + 1;
                 if (lowerSql.includes('password_hash')) user.password_hash = bindings[0];
                 if (lowerSql.includes('json_patch')) {
@@ -1111,6 +1112,135 @@ async function run() {
         assert.ok(limited, 'auth rate limiter must kick in');
         assert.equal(limited.headers.get('Retry-After'), '60');
         assert.equal(await limited.json().then((d) => d.error), 'Too Many Auth Attempts. Try again later.');
+    });
+
+    await test('Entry metadata update preserves stored image without reading the blob', async () => {
+        const env = makeEnv();
+        const { token } = await registerAndLogin(env, 'imgpreserve@example.com', 'imgpreserve');
+        const auth = { Authorization: `Bearer ${token}` };
+        const image = 'data:image/png;base64,' + btoa('preserved-image');
+        const base = {
+            id: 'img_preserve_1', date: '2026-05-01', type: 'saham', amount: 0,
+            title: 'With image', reason: '', highlight: false, pinned: false,
+            timestamp: Date.now(), imageData: image
+        };
+        const create = await worker.fetch(req('POST', '/api/entries', base, auth), env, ctx);
+        assert.equal(create.status, 200);
+
+        const queries = [];
+        const originalPrepare = env.DB.prepare.bind(env.DB);
+        env.DB.prepare = (sql) => {
+            queries.push(sql);
+            return originalPrepare(sql);
+        };
+        const update = await worker.fetch(req('POST', '/api/entries', {
+            ...base, title: 'Metadata only', imageData: undefined
+        }, auth), env, ctx);
+        env.DB.prepare = originalPrepare;
+
+        assert.equal(update.status, 200);
+        assert.ok(
+            !queries.some(q => q.trim().toLowerCase().startsWith('select') && q.toLowerCase().includes('image_data')),
+            'metadata-only update must not SELECT the image blob'
+        );
+        const stored = env.DB.entries.find(e => e.id === 'img_preserve_1');
+        assert.equal(stored.title, 'Metadata only');
+        assert.equal(stored.image_data, image);
+        assert.equal(stored.has_image, 1);
+
+        const clear = await worker.fetch(req('POST', '/api/entries', { ...base, imageData: null }, auth), env, ctx);
+        assert.equal(clear.status, 200);
+        const cleared = env.DB.entries.find(e => e.id === 'img_preserve_1');
+        assert.equal(cleared.image_data, null);
+        assert.equal(cleared.has_image, 0);
+    });
+
+    await test('Entry validation rejects spoofed Content-Type and partial numeric strings', async () => {
+        const env = makeEnv();
+        const { token } = await registerAndLogin(env, 'strictnum@example.com', 'strictnum');
+        const auth = { Authorization: `Bearer ${token}` };
+        const base = {
+            id: 'strict_num_1', date: '2026-07-01', type: 'saham', amount: 10,
+            title: 'Strict', reason: '', highlight: false, pinned: false, timestamp: Date.now()
+        };
+
+        const spoofed = await worker.fetch(req('POST', '/api/entries', base, {
+            ...auth, 'Content-Type': 'text/plain; application/json'
+        }), env, ctx);
+        assert.equal(spoofed.status, 400);
+        assert.equal((await spoofed.json()).error, 'Invalid Content-Type');
+
+        const spoofedSync = await worker.fetch(req('POST', '/api/data/sync', { entries: [base] }, {
+            ...auth, 'Content-Type': 'text/plain; application/json'
+        }), env, ctx);
+        assert.equal(spoofedSync.status, 400);
+
+        const charsetOk = await worker.fetch(req('POST', '/api/entries', {
+            ...base, id: 'strict_num_ok', amount: '1234.56789123'
+        }, { ...auth, 'Content-Type': 'application/json; charset=utf-8' }), env, ctx);
+        assert.equal(charsetOk.status, 200);
+        assert.equal(env.DB.entries.find(e => e.id === 'strict_num_ok').amount, 1234.5679);
+
+        for (const badAmount of ['12abc', '0x10', [10], { value: 10 }, true, '']) {
+            const res = await worker.fetch(req('POST', '/api/entries', {
+                ...base, id: 'strict_num_bad', amount: badAmount
+            }, auth), env, ctx);
+            assert.equal(res.status, 400, `amount ${JSON.stringify(badAmount)} must be rejected`);
+        }
+
+        const maxOk = await worker.fetch(req('POST', '/api/entries', {
+            ...base, id: 'strict_max', amount: 1000000000000,
+            timestamp: '1700000000000abc', highlight: 'false'
+        }, auth), env, ctx);
+        assert.equal(maxOk.status, 200);
+        const savedMax = env.DB.entries.find(e => e.id === 'strict_max');
+        assert.equal(savedMax.amount, 1000000000000);
+        assert.equal(savedMax.highlight, 0, '"false" must not coerce to true');
+        assert.ok(Math.abs(savedMax.timestamp - Date.now()) < 5000, 'partial timestamp string must fall back to now');
+
+        const over = await worker.fetch(req('POST', '/api/entries', {
+            ...base, id: 'strict_over', amount: 1000000000001
+        }, auth), env, ctx);
+        assert.equal(over.status, 400);
+    });
+
+    await test('ETag revision invalidates on delete, bulk sync and reset', async () => {
+        const env = makeEnv();
+        const { token } = await registerAndLogin(env, 'etagrev@example.com', 'etagrev');
+        const auth = { Authorization: `Bearer ${token}` };
+        const entry = {
+            id: 'etag_rev_1', date: '2026-06-01', type: 'saham', amount: 1,
+            title: 'One', reason: '', highlight: false, pinned: false, timestamp: Date.now()
+        };
+        assert.equal((await worker.fetch(req('POST', '/api/entries', entry, auth), env, ctx)).status, 200);
+
+        const getEtag = async (extra = {}) => {
+            const res = await worker.fetch(req('GET', '/api/entries', null, { ...auth, ...extra }), env, ctx);
+            return { status: res.status, etag: res.headers.get('ETag') };
+        };
+
+        const first = await getEtag();
+        assert.equal(first.status, 200);
+        const del = await worker.fetch(req('DELETE', '/api/entries/etag_rev_1', null, auth), env, ctx);
+        assert.equal(del.status, 200);
+        const afterDelete = await getEtag({ 'If-None-Match': first.etag });
+        assert.equal(afterDelete.status, 200, 'delete must invalidate ETag');
+        assert.notEqual(afterDelete.etag, first.etag);
+
+        const sync = await worker.fetch(req('POST', '/api/data/sync', {
+            entries: [{ ...entry, id: 'etag_rev_2' }]
+        }, auth), env, ctx);
+        assert.equal(sync.status, 200);
+        const syncEtag = sync.headers.get('ETag');
+        assert.ok(syncEtag && syncEtag !== afterDelete.etag);
+        const afterSync = await getEtag({ 'If-None-Match': syncEtag });
+        assert.equal(afterSync.status, 304, 'sync ETag must match the next GET');
+
+        const reset = await worker.fetch(req('DELETE', '/api/data/reset', null, auth), env, ctx);
+        assert.equal(reset.status, 200);
+        const afterReset = await getEtag({ 'If-None-Match': syncEtag });
+        assert.equal(afterReset.status, 200, 'reset must invalidate ETag');
+        assert.notEqual(afterReset.etag, syncEtag);
     });
 
     console.log('\n🎉 Security Regression Suite: all passed');
